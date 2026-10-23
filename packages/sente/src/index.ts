@@ -1,20 +1,18 @@
 import yargs from "yargs"
 import { hideBin } from "yargs/helpers"
-import type { Argv, CommandModule } from "yargs"
+
 import { UI } from "./cli/ui"
 import { InstallationDev, InstallationVersion } from "@sente-ai/core/installation/version"
 import { FormatError } from "./cli/error"
 import { EOL } from "os"
 import { errorMessage } from "./util/error"
 import { Heap } from "./cli/heap"
-// yargs always runs the default command's builder (even for --version or a bare --help)
-// to assemble its own command/option list, so making this one lazy buys nothing and
-// trips a yargs limitation where an async default-command builder leaves showHelp()'s
-// internal `out` buffer empty. Keep it a static import; every other subcommand builder
-// below stays lazy since yargs only invokes those when that specific command is selected.
-import { TuiThreadCommand } from "./cli/cmd/tui"
+import { CliCommands } from "./cli/commands"
 
 const args = hideBin(process.argv)
+// 対話画面だけで起動する時は、他のコマンド(run/serve 等)のモジュールを画面側で読み込まない。
+// 画面側の実行環境にサーバー一式の読み込みが二重に乗るのを避ける(サーバーは worker 側で読み込む)。
+const commands = await CliCommands.load(args)
 
 function lazyCommand(
   command: string,
