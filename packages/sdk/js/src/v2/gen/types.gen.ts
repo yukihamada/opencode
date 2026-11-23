@@ -2601,6 +2601,12 @@ export type SessionBtwAnswer = {
     input: number
     output: number
   }
+  fallback?: boolean
+  approval?: {
+    spent: number
+    estimate?: number
+    limit: number
+  }
   error?: string
 }
 
@@ -10200,8 +10206,15 @@ export type SessionSummarizeResponse = SessionSummarizeResponses[keyof SessionSu
 export type SessionBtwData = {
   body?: {
     question: string
-    providerID?: string
-    modelID?: string
+    model?: {
+      providerID: string
+      modelID: string
+    }
+    main?: {
+      providerID: string
+      modelID: string
+    }
+    approve?: boolean
   }
   path: {
     sessionID: string
