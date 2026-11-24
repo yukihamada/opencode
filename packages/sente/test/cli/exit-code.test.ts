@@ -13,12 +13,14 @@ describe("cli.exit-code", () => {
       Quota: 6,
       PermissionDenied: 7,
       GoalUnmet: 8,
+      Unfinished: 9,
       Restart: 75,
     })
   })
 
   test("never restarts an unattended run that its policy refused", () => {
     expect(shouldRestart(ExitCode.PermissionDenied)).toBe(false)
+    expect(shouldRestart(ExitCode.Unfinished)).toBe(false)
   })
 
   test("classifies auth failures as 3 so callers do not retry", () => {
