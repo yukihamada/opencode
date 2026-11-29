@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""End-to-end check: a turn started while the model endpoint is unreachable waits and finishes once it is back.
+"""End-to-end check: a turn started while the network is gone waits and finishes once it is back.
 
-The fake OpenAI-compatible server is NOT listening when `sente run` starts (connection refused, as when
-offline). It starts after --down seconds. Pass = the run exits 0 with the answer, no error event, and it
-finished soon after the server came back. Runs in a throwaway HOME; never touches real config or APIs.
+"Network gone" is simulated: the fake OpenAI-compatible server (on this machine's LAN address, so it is
+not treated as a local model server) is NOT listening when `sente run` starts, and the independent
+hosts are replaced with an unroutable address (SENTE_OFFLINE_ANCHORS). The server starts after --down
+seconds. Pass = the run exits 0 with the answer, no error event, and it finished soon after the server
+came back. Runs in a throwaway HOME; never touches real config or APIs.
 
 Usage: offline-resume-e2e.py --cmd "<sente command>" --root DIR [--down 20]
 """
@@ -12,6 +14,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 MARK = "OFFLINE_RESUME_OK"
+
+
+def lan_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))  # no packet is sent; picks the outgoing interface
+        return s.getsockname()[0]
+    finally:
+        s.close()
 
 
 def free_port():
@@ -59,18 +70,20 @@ def main():
     (home / ".config" / "sente").mkdir(parents=True)
     project.mkdir()
     port = free_port()
+    host = lan_ip()
     config = {
         "model": "fake/local", "small_model": "fake/local", "autoupdate": False, "share": "disabled",
         "permission": {"*": "allow"},
         "provider": {"fake": {"name": "Local fixture", "npm": "@ai-sdk/openai-compatible", "env": [],
-            "options": {"apiKey": "local-fixture", "baseURL": f"http://127.0.0.1:{port}/v1"},
+            "options": {"apiKey": "local-fixture", "baseURL": f"http://{host}:{port}/v1"},
             "models": {"local": {"id": "local", "name": "Local fixture", "tool_call": True, "attachment": False,
                 "reasoning": False, "temperature": False, "release_date": "2025-01-01",
                 "limit": {"context": 1000000, "output": 32000}, "cost": {"input": 0, "output": 0}}}}},
     }
     (home / ".config" / "sente" / "sente.json").write_text(json.dumps(config))
     env = {k: os.environ[k] for k in ("PATH", "SHELL") if k in os.environ}
-    env.update({"HOME": str(home), "PWD": str(project), "LANG": "ja_JP.UTF-8", "SENTE_DISABLE_AUTOUPDATE": "1"})
+    env.update({"HOME": str(home), "PWD": str(project), "LANG": "ja_JP.UTF-8", "SENTE_DISABLE_AUTOUPDATE": "1",
+                "SENTE_OFFLINE_ANCHORS": "10.255.255.1:443"})
     for key, suffix in (("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"),
                         ("XDG_STATE_HOME", ".local/state"), ("XDG_CACHE_HOME", ".cache")):
         env[key] = str(home / suffix)
@@ -79,7 +92,7 @@ def main():
 
     def bring_up():
         time.sleep(args.down)
-        server["s"] = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        server["s"] = ThreadingHTTPServer((host, port), Handler)
         server["up"] = time.monotonic()
         server["s"].serve_forever()
 

@@ -757,6 +757,7 @@ const layer = Layer.effect(
               SessionRetry.policy({
                 provider: input.model.providerID,
                 url: input.model.api.url,
+                session: input.sessionID,
                 parse,
                 set: (info) => {
                   return status.set(ctx.sessionID, {
