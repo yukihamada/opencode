@@ -220,14 +220,17 @@ export function policy(opts: {
   offlineWaitMs?: number
   probeIntervalMs?: number
 }) {
-  const probe = opts.probe ?? ((target: string) => SessionNetwork.online(target))
+  const probe = (target: string, dns: boolean) =>
+    opts.probe ? opts.probe(target) : SessionNetwork.online(target, undefined, SessionNetwork.anchors(process.env, dns))
   const interval = opts.probeIntervalMs ?? SessionNetwork.PROBE_INTERVAL_MS
   return Schedule.fromStepWithMetadata(
     Effect.sync(() => {
       // Per run of the request: tries that count against RETRY_MAX_RETRIES, and requests resent
       // after an outage. Waiting for the network does not use up tries.
       let tries = 0
-      let resends = 0
+      let localResends = 0
+      const resends = (now: number) => (opts.session ? SessionNetwork.resendCount(opts.session, now) : localResends)
+      const resent = (now: number) => (opts.session ? SessionNetwork.resent(opts.session, now) : ++localResends)
       // Outage start when no session key is given (the session map covers reruns otherwise).
       let localSince: number | undefined
       const outageStart = (now: number) =>
@@ -244,9 +247,10 @@ export function policy(opts: {
         const failed = isRecord(data.metadata) && typeof data.metadata.url === "string" ? data.metadata.url : undefined
         const where = { url: failed || opts.url, message: typeof data.message === "string" ? data.message : undefined }
         const target = SessionNetwork.probeHost(where)
+        const dns = SessionNetwork.dnsFailure(error)
         const lost =
           limit > 0 &&
-          resends < RETRY_MAX_OFFLINE_RESENDS &&
+          resends(Date.now()) < RETRY_MAX_OFFLINE_RESENDS &&
           SessionNetwork.offline(error) &&
           SessionNetwork.waitable(where)
         if (!retry && !lost) return Cause.done(meta.attempt)
@@ -255,14 +259,14 @@ export function policy(opts: {
             // Wait only when nothing answers, not the endpoint nor the independent anchors. If the
             // network is up, this endpoint itself is down or misconfigured: an ordinary failure with
             // the ordinary budget, so it ends instead of waiting.
-            if (!(yield* Effect.promise(() => probe(target)))) {
+            if (!(yield* Effect.promise(() => probe(target, dns)))) {
               const start = yield* Clock.currentTimeMillis
               const since = outageStart(start)
               if (start - since < limit) {
                 yield* opts.set({ attempt: tries + 1, message: SessionNetwork.waitingNote(), next: start })
                 while (true) {
                   yield* Effect.sleep(Duration.millis(interval))
-                  if (yield* Effect.promise(() => probe(target))) {
+                  if (yield* Effect.promise(() => probe(target, dns))) {
                     outageEnd()
                     break
                   }
@@ -270,7 +274,7 @@ export function policy(opts: {
                   outageStart(now)
                   if (now - since >= limit) break
                 }
-                resends++
+                resent(yield* Clock.currentTimeMillis)
                 return [meta.attempt, Duration.zero] as [number, Duration.Duration]
               }
             } else {

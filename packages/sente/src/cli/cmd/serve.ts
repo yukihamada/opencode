@@ -11,6 +11,9 @@ export const ServeCommand = effectCmd({
   // need for an ambient project InstanceContext at startup.
   instance: false,
   handler: Effect.fn("Cli.serve")(function* (args) {
+    // Turns sent with `run --attach` execute here: nobody may be watching, so outages are waited out
+    // for minutes, not hours (see SessionNetwork.maxWaitMs).
+    process.env.SENTE_HEADLESS_SERVER ??= "1"
     const { Server } = yield* Effect.promise(() => import("../../server/server"))
     if (!Flag.SENTE_SERVER_PASSWORD) {
       console.log("Warning: SENTE_SERVER_PASSWORD is not set; server is unsecured.")

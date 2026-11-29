@@ -204,7 +204,7 @@ describe("session.retry.policy probe target", () => {
             message: "Cannot connect to API: ECONNREFUSED",
             isRetryable: true,
             responseHeaders: { "retry-after-ms": "0" },
-            metadata: { url: "http://10.0.0.5:8123/v1/chat/completions" },
+            metadata: { url: "http://gw.example.net:8123/v1/chat/completions" },
           }).toObject(),
         ),
       )
@@ -217,7 +217,7 @@ describe("session.retry.policy probe target", () => {
           }).toObject(),
         ),
       )
-      expect(hosts).toStrictEqual(["10.0.0.5:8123", "other.example.com:443"])
+      expect(hosts).toStrictEqual(["gw.example.net:8123", "other.example.com:443"])
     }),
   )
 })
@@ -227,6 +227,36 @@ describe("session.network review fixes", () => {
     for (const t of ["localhost:11434", "127.0.0.1:8080", "[::1]:11434", "foo.localhost:80", "0.0.0.0:1234"])
       expect(SessionNetwork.loopback(t)).toBe(true)
     for (const t of ["api.teai.io:443", "10.0.0.5:8123", "[2001:db8::1]:443"]) expect(SessionNetwork.loopback(t)).toBe(false)
+  })
+
+  test("a server on the local network is not waited for either", () => {
+    for (const t of ["10.0.0.5:8123", "192.168.1.20:11434", "172.20.0.2:80", "[fd12::1]:443", "nas.local:8080"])
+      expect(SessionNetwork.privateHost(t)).toBe(true)
+    for (const t of ["172.32.0.1:80", "api.teai.io:443", "8.8.8.8:443"]) expect(SessionNetwork.privateHost(t)).toBe(false)
+    expect(SessionNetwork.waitable({ url: "http://192.168.1.20:11434/v1" }, {})).toBe(false)
+  })
+
+  test("a failed name lookup is checked against hosts that need DNS too", () => {
+    expect(SessionNetwork.dnsFailure(dnsFail())).toBe(true)
+    expect(SessionNetwork.dnsFailure(refused())).toBe(false)
+    expect(SessionNetwork.anchors({}, true)).toStrictEqual(SessionNetwork.NAME_ANCHORS)
+    expect(SessionNetwork.anchors({}, false)).toStrictEqual(SessionNetwork.ANCHORS)
+    expect(SessionNetwork.NAME_ANCHORS.every((a) => !/^\d/.test(a))).toBe(true)
+    expect(SessionNetwork.anchors({ SENTE_OFFLINE_ANCHORS: "a:1, b:2" }, true)).toStrictEqual(["a:1", "b:2"])
+  })
+
+  test("a headless server waits 10 minutes by default", () => {
+    expect(SessionNetwork.maxWaitMs({ SENTE_HEADLESS_SERVER: "1" })).toBe(10 * 60 * 1000)
+  })
+
+  test("resends are counted per session across reruns and forgotten after quiet time", () => {
+    const key = "ses_resend_test"
+    expect(SessionNetwork.resendCount(key, 0)).toBe(0)
+    expect(SessionNetwork.resent(key, 1_000)).toBe(1)
+    expect(SessionNetwork.resent(key, 2_000)).toBe(2)
+    expect(SessionNetwork.resendCount(key, 3_000)).toBe(2)
+    expect(SessionNetwork.resendCount(key, 2_000 + 11 * 60_000)).toBe(0)
+    expect(SessionNetwork.resent(key, 2_000 + 11 * 60_000)).toBe(1)
   })
 
   test("no waiting for a local model server or behind a proxy on this machine", () => {

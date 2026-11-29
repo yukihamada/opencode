@@ -96,11 +96,13 @@ export function unstableNote(lang: "ja" | "en" = ProviderQuota.language()): stri
 
 /**
  * Longest one outage may be waited out. Default 12h in the interactive screen, 10 minutes for
- * non-interactive runs (`sente run`, scripts, CI) so they still end. `SENTE_OFFLINE_WAIT_MS=0` turns waiting off.
+ * non-interactive runs (`sente run`, scripts, CI) and a headless `sente serve` (where `run --attach`
+ * turns execute) so they still end. `SENTE_OFFLINE_WAIT_MS=0` turns waiting off.
  */
 export function maxWaitMs(env: Record<string, string | undefined> = process.env): number {
   const raw = env.SENTE_OFFLINE_WAIT_MS
-  const fallback = env.SENTE_NONINTERACTIVE === "1" ? 10 * 60 * 1000 : 12 * 60 * 60 * 1000
+  const unattended = env.SENTE_NONINTERACTIVE === "1" || env.SENTE_HEADLESS_SERVER === "1"
+  const fallback = unattended ? 10 * 60 * 1000 : 12 * 60 * 60 * 1000
   if (raw === undefined || raw.trim() === "") return fallback
   const value = Number(raw)
   return Number.isFinite(value) && value >= 0 ? value : fallback
@@ -123,6 +125,23 @@ export function outageStart(key: string | undefined, now: number): number {
   outages.set(key, { start: now, last: now })
   return now
 }
+/**
+ * Requests resent after an outage, per session, across reruns of the turn. Each resend may re-send the
+ * whole context, so a network that keeps flapping must not resend forever. Forgotten after 10 quiet minutes.
+ */
+const RESEND_GAP_MS = 10 * 60 * 1000
+const resends = new Map<string, { count: number; last: number }>()
+export function resent(key: string, now: number): number {
+  const known = resends.get(key)
+  const count = known && now - known.last < RESEND_GAP_MS ? known.count + 1 : 1
+  resends.set(key, { count, last: now })
+  return count
+}
+export function resendCount(key: string, now: number): number {
+  const known = resends.get(key)
+  return known && now - known.last < RESEND_GAP_MS ? known.count : 0
+}
+
 export function outageEnd(key: string | undefined) {
   if (key) outages.delete(key)
 }
@@ -175,10 +194,27 @@ function split(target: string): { host: string; port: number } {
  * this machine (it always answers, so it cannot tell us whether the internet is back).
  */
 export function waitable(input: { url?: string; message?: string }, env: Record<string, string | undefined> = process.env) {
-  if (loopback(probeHost(input, {}))) return false
+  const endpoint = probeHost(input, {})
+  // A server on the local network (another machine's Ollama, an intranet gateway) being unreachable
+  // says nothing about the internet, and the internet anchors cannot tell whether the LAN is fine.
+  if (loopback(endpoint) || privateHost(endpoint)) return false
   const proxy = env.HTTPS_PROXY || env.https_proxy || env.ALL_PROXY || env.all_proxy
   if (proxy && loopback(probeHost(input, env))) return false
   return true
+}
+
+/** A private-network address (RFC 1918, IPv6 ULA / link-local) or a .local name. */
+export function privateHost(target: string): boolean {
+  const host = split(target).host.toLowerCase()
+  return (
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^f[cd][0-9a-f]{2}:/.test(host) ||
+    /^fe80:/.test(host) ||
+    host.endsWith(".local")
+  )
 }
 
 /** A host on this machine. */
@@ -200,10 +236,24 @@ export function loopback(target: string): boolean {
  */
 export const ANCHORS = [`${DEFAULT_HOST}:443`, "1.1.1.1:443", "8.8.8.8:443"]
 
+/**
+ * For a failed name lookup: hosts that need DNS too. With only IP anchors, "DNS is down but IP works"
+ * (VPN reconnect, a crashed router resolver) would look online and the turn would fail.
+ */
+export const NAME_ANCHORS = [`${DEFAULT_HOST}:443`, "one.one.one.one:443", "dns.google:443"]
+
+const DNS_FAILURE = /\b(?:ENOTFOUND|EAI_AGAIN|EAI_NONAME)\b|getaddrinfo/i
+export function dnsFailure(error: unknown): boolean {
+  if (!isRecord(error) || !isRecord(error.data)) return false
+  const code = isRecord(error.data.metadata) ? String(error.data.metadata.code ?? "") : ""
+  const message = typeof error.data.message === "string" ? error.data.message : ""
+  return DNS_FAILURE.test(code) || DNS_FAILURE.test(message)
+}
+
 /** `SENTE_OFFLINE_ANCHORS=host:port,...` replaces them (end-to-end checks simulate a dead network with it). */
-export function anchors(env: Record<string, string | undefined> = process.env): string[] {
+export function anchors(env: Record<string, string | undefined> = process.env, dns = false): string[] {
   const list = env.SENTE_OFFLINE_ANCHORS?.split(",").map((a) => a.trim()).filter(Boolean)
-  return list?.length ? list : ANCHORS
+  return list?.length ? list : dns ? NAME_ANCHORS : ANCHORS
 }
 
 /** True when the endpoint or any anchor answers. False only when nothing does: the network is gone. */
