@@ -2245,7 +2245,7 @@ export function Prompt(props: PromptProps) {
                       onMount(() => {
                         const timer = setInterval(() => {
                           const next = retry()?.next
-                          if (next) setSeconds(Math.round((next - Date.now()) / 1000))
+                          setSeconds(next ? Math.round((next - Date.now()) / 1000) : 0)
                         }, 1000)
 
                         onCleanup(() => {
@@ -2256,7 +2256,7 @@ export function Prompt(props: PromptProps) {
                         const r = retry()
                         if (!r) return
                         if (isTruncated()) {
-                          void DialogAlert.show(dialog, "Retry Error", r.message)
+                          void DialogAlert.show(dialog, "Retrying", r.message)
                         }
                       }
 
@@ -2265,15 +2265,16 @@ export function Prompt(props: PromptProps) {
                         if (!r) return ""
                         const baseMessage = message()
                         const truncatedHint = isTruncated() ? " (click to expand)" : ""
+                        // A retry is Sente handling a hiccup on its own, not a failure: show it as a quiet
+                        // status (muted, no attempt counter) and only the countdown when there is one.
                         const duration = formatDuration(seconds())
-                        const retryInfo = ` [retrying ${duration ? `in ${duration} ` : ""}attempt #${r.attempt}]`
-                        return baseMessage + truncatedHint + retryInfo
+                        return baseMessage + truncatedHint + (duration ? ` · ${duration}` : "")
                       }
 
                       return (
                         <Show when={retry()}>
                           <box onMouseUp={handleMessageClick}>
-                            <text fg={theme.error}>{retryText()}</text>
+                            <text fg={theme.textMuted}>{retryText()}</text>
                           </box>
                         </Show>
                       )
