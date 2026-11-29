@@ -204,56 +204,81 @@ function parseJSON(value: unknown) {
   })
 }
 
+/** Requests sent after waiting out an outage, per run. Bounds the cost when the network keeps flapping mid-answer. */
+export const RETRY_MAX_OFFLINE_RESENDS = 30
+
 export function policy(opts: {
   provider: string
   parse: (error: unknown) => Err
   set: (input: { attempt: number; message: string; action?: Retryable["action"]; next: number }) => Effect.Effect<void>
-  /** Model endpoint; its host is what we probe while waiting for the network. */
+  /** Model endpoint; used when the error does not say which URL failed. */
   url?: string
-  /** Overrides for tests. */
-  probe?: (host: string) => Promise<boolean>
+  /** Session the request belongs to: one outage is measured across reruns of the turn. */
+  session?: string
+  /** Overrides for tests. `probe` answers "is the network up?" for an endpoint (default: it or any anchor answers). */
+  probe?: (target: string) => Promise<boolean>
   offlineWaitMs?: number
   probeIntervalMs?: number
 }) {
-  const probe = opts.probe ?? ((host: string) => SessionNetwork.reachable(host))
+  const probe = (target: string, dns: boolean) =>
+    opts.probe ? opts.probe(target) : SessionNetwork.online(target, undefined, SessionNetwork.anchors(process.env, dns))
   const interval = opts.probeIntervalMs ?? SessionNetwork.PROBE_INTERVAL_MS
   return Schedule.fromStepWithMetadata(
     Effect.sync(() => {
-      // Per run of the request: tries that count against RETRY_MAX_RETRIES, and when the
-      // current stretch without a network began. Waiting for the network does not use up tries.
+      // Per run of the request: tries that count against RETRY_MAX_RETRIES, and requests resent
+      // after an outage. Waiting for the network does not use up tries.
       let tries = 0
-      let offlineSince: number | undefined
+      let localResends = 0
+      const resends = (now: number) => (opts.session ? SessionNetwork.resendCount(opts.session, now) : localResends)
+      const resent = (now: number) => (opts.session ? SessionNetwork.resent(opts.session, now) : ++localResends)
+      // Outage start when no session key is given (the session map covers reruns otherwise).
+      let localSince: number | undefined
+      const outageStart = (now: number) =>
+        opts.session ? SessionNetwork.outageStart(opts.session, now) : (localSince ??= now)
+      const outageEnd = () => {
+        localSince = undefined
+        SessionNetwork.outageEnd(opts.session)
+      }
       return (meta: Schedule.InputMetadata<unknown>) => {
         const error = opts.parse(meta.input)
         const retry = retryable(error, opts.provider)
         const limit = opts.offlineWaitMs ?? SessionNetwork.maxWaitMs()
-        const lost = limit > 0 && SessionNetwork.offline(error)
+        const data = isRecord(error.data) ? error.data : {}
+        const failed = isRecord(data.metadata) && typeof data.metadata.url === "string" ? data.metadata.url : undefined
+        const where = { url: failed || opts.url, message: typeof data.message === "string" ? data.message : undefined }
+        const target = SessionNetwork.probeHost(where)
+        const dns = SessionNetwork.dnsFailure(error)
+        const lost =
+          limit > 0 &&
+          resends(Date.now()) < RETRY_MAX_OFFLINE_RESENDS &&
+          SessionNetwork.offline(error) &&
+          SessionNetwork.waitable(where)
         if (!retry && !lost) return Cause.done(meta.attempt)
         return Effect.gen(function* () {
           if (lost) {
-            const data = isRecord(error.data) ? error.data : {}
-            const failed = isRecord(data.metadata) && typeof data.metadata.url === "string" ? data.metadata.url : undefined
-            const host = SessionNetwork.probeHost({
-              // the URL the request actually failed on beats the configured one (baseURL overrides it)
-              url: failed || opts.url,
-              message: typeof data.message === "string" ? data.message : undefined,
-            })
-            // If the network is fine, the server itself refused or dropped us: an ordinary
-            // failure with the ordinary budget, so a dead endpoint cannot loop forever.
-            if (!(yield* Effect.promise(() => probe(host)))) {
+            // Wait only when nothing answers, not the endpoint nor the independent anchors. If the
+            // network is up, this endpoint itself is down or misconfigured: an ordinary failure with
+            // the ordinary budget, so it ends instead of waiting.
+            if (!(yield* Effect.promise(() => probe(target, dns)))) {
               const start = yield* Clock.currentTimeMillis
-              offlineSince ??= start
-              if (start - offlineSince < limit) {
+              const since = outageStart(start)
+              if (start - since < limit) {
                 yield* opts.set({ attempt: tries + 1, message: SessionNetwork.waitingNote(), next: start })
                 while (true) {
                   yield* Effect.sleep(Duration.millis(interval))
-                  if (yield* Effect.promise(() => probe(host))) break
-                  if ((yield* Clock.currentTimeMillis) - offlineSince >= limit) break
+                  if (yield* Effect.promise(() => probe(target, dns))) {
+                    outageEnd()
+                    break
+                  }
+                  const now = yield* Clock.currentTimeMillis
+                  outageStart(now)
+                  if (now - since >= limit) break
                 }
+                resent(Date.now()) // same clock as the resends() check above
                 return [meta.attempt, Duration.zero] as [number, Duration.Duration]
               }
             } else {
-              offlineSince = undefined
+              outageEnd()
             }
           }
           if (!retry) return yield* Cause.done(meta.attempt)
@@ -263,7 +288,7 @@ export function policy(opts: {
           const now = yield* Clock.currentTimeMillis
           yield* opts.set({
             attempt: tries,
-            message: SessionNetwork.offline(error) ? SessionNetwork.unstableNote() : retry.message,
+            message: SessionNetwork.noResponse(error) ? SessionNetwork.unstableNote() : retry.message,
             action: retry.action,
             next: now + wait,
           })
