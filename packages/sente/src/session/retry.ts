@@ -6,6 +6,7 @@ import { iife } from "@/util/iife"
 import { isRecord } from "@/util/record"
 import { ProviderQuota } from "@/provider/quota"
 import { SessionModelFallback } from "./model-fallback"
+import { SessionNetwork } from "./network"
 
 export type Err = ReturnType<NamedError["toObject"]>
 
@@ -207,24 +208,68 @@ export function policy(opts: {
   provider: string
   parse: (error: unknown) => Err
   set: (input: { attempt: number; message: string; action?: Retryable["action"]; next: number }) => Effect.Effect<void>
+  /** Model endpoint; its host is what we probe while waiting for the network. */
+  url?: string
+  /** Overrides for tests. */
+  probe?: (host: string) => Promise<boolean>
+  offlineWaitMs?: number
+  probeIntervalMs?: number
 }) {
+  const probe = opts.probe ?? ((host: string) => SessionNetwork.reachable(host))
+  const interval = opts.probeIntervalMs ?? SessionNetwork.PROBE_INTERVAL_MS
   return Schedule.fromStepWithMetadata(
-    Effect.succeed((meta: Schedule.InputMetadata<unknown>) => {
-      const error = opts.parse(meta.input)
-      const retry = retryable(error, opts.provider)
-      if (!retry) return Cause.done(meta.attempt)
-      if (meta.attempt > RETRY_MAX_RETRIES) return Cause.done(meta.attempt)
-      return Effect.gen(function* () {
-        const wait = delay(meta.attempt, SessionV1.APIError.isInstance(error) ? error : undefined)
-        const now = yield* Clock.currentTimeMillis
-        yield* opts.set({
-          attempt: meta.attempt,
-          message: retry.message,
-          action: retry.action,
-          next: now + wait,
+    Effect.sync(() => {
+      // Per run of the request: tries that count against RETRY_MAX_RETRIES, and when the
+      // current stretch without a network began. Waiting for the network does not use up tries.
+      let tries = 0
+      let offlineSince: number | undefined
+      return (meta: Schedule.InputMetadata<unknown>) => {
+        const error = opts.parse(meta.input)
+        const retry = retryable(error, opts.provider)
+        const limit = opts.offlineWaitMs ?? SessionNetwork.maxWaitMs()
+        const lost = limit > 0 && SessionNetwork.offline(error)
+        if (!retry && !lost) return Cause.done(meta.attempt)
+        return Effect.gen(function* () {
+          if (lost) {
+            const data = isRecord(error.data) ? error.data : {}
+            const failed = isRecord(data.metadata) && typeof data.metadata.url === "string" ? data.metadata.url : undefined
+            const host = SessionNetwork.probeHost({
+              // the URL the request actually failed on beats the configured one (baseURL overrides it)
+              url: failed || opts.url,
+              message: typeof data.message === "string" ? data.message : undefined,
+            })
+            // If the network is fine, the server itself refused or dropped us: an ordinary
+            // failure with the ordinary budget, so a dead endpoint cannot loop forever.
+            if (!(yield* Effect.promise(() => probe(host)))) {
+              const start = yield* Clock.currentTimeMillis
+              offlineSince ??= start
+              if (start - offlineSince < limit) {
+                yield* opts.set({ attempt: tries + 1, message: SessionNetwork.waitingNote(), next: start })
+                while (true) {
+                  yield* Effect.sleep(Duration.millis(interval))
+                  if (yield* Effect.promise(() => probe(host))) break
+                  if ((yield* Clock.currentTimeMillis) - offlineSince >= limit) break
+                }
+                return [meta.attempt, Duration.zero] as [number, Duration.Duration]
+              }
+            } else {
+              offlineSince = undefined
+            }
+          }
+          if (!retry) return yield* Cause.done(meta.attempt)
+          tries++
+          if (tries > RETRY_MAX_RETRIES) return yield* Cause.done(meta.attempt)
+          const wait = delay(tries, SessionV1.APIError.isInstance(error) ? error : undefined)
+          const now = yield* Clock.currentTimeMillis
+          yield* opts.set({
+            attempt: tries,
+            message: SessionNetwork.offline(error) ? SessionNetwork.unstableNote() : retry.message,
+            action: retry.action,
+            next: now + wait,
+          })
+          return [meta.attempt, Duration.millis(wait)] as [number, Duration.Duration]
         })
-        return [meta.attempt, Duration.millis(wait)] as [number, Duration.Duration]
-      })
+      }
     }),
   )
 }

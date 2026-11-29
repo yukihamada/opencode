@@ -1,0 +1,219 @@
+import { describe, expect, test } from "bun:test"
+import net from "node:net"
+import { LayerNode } from "@sente-ai/core/effect/layer-node"
+import { SessionV1 } from "@sente-ai/core/v1/session"
+import { NamedError } from "@sente-ai/core/util/error"
+import { Effect, Schedule } from "effect"
+import { CrossSpawnSpawner } from "@sente-ai/core/cross-spawn-spawner"
+import { ProviderV2 } from "@sente-ai/core/provider"
+import { SessionNetwork } from "../../src/session/network"
+import { SessionRetry } from "../../src/session/retry"
+import { MessageV2 } from "../../src/session/message-v2"
+import { SessionStatus } from "../../src/session/status"
+import { testEffect } from "../lib/effect"
+
+const it = testEffect(LayerNode.compile(LayerNode.group([SessionStatus.node, CrossSpawnSpawner.node])))
+const providerID = ProviderV2.ID.make("test")
+
+// The shapes Bun's fetch actually throws when offline (measured with Bun 1.4.4).
+function bunError(message: string, code: string) {
+  const e = new TypeError(message) as TypeError & { code: string }
+  e.code = code
+  return e
+}
+const dnsFail = () =>
+  MessageV2.fromError(bunError("getaddrinfo ENOTFOUND api.teai.io", "ENOTFOUND"), { providerID })
+const refused = () =>
+  new SessionV1.APIError({
+    message: "Cannot connect to API: ECONNREFUSED: Unable to connect. Is the computer able to access the url?",
+    isRetryable: true,
+  }).toObject()
+const reset = () =>
+  MessageV2.fromError(Object.assign(new Error("socket closed"), { code: "ECONNRESET" }), { providerID })
+const http503 = () =>
+  new SessionV1.APIError({ message: "Service Unavailable", statusCode: 503, isRetryable: true }).toObject()
+const parse = (e: unknown) => e as SessionRetry.Err
+
+describe("session.network.offline", () => {
+  test("recognises a failed DNS lookup, a refused connection and a dropped socket", () => {
+    expect(SessionNetwork.offline(dnsFail())).toBe(true)
+    expect(SessionNetwork.offline(refused())).toBe(true)
+    expect(SessionNetwork.offline(reset())).toBe(true)
+  })
+
+  test("does not treat answers from the server, aborts or other errors as offline", () => {
+    expect(SessionNetwork.offline(http503())).toBe(false)
+    expect(
+      SessionNetwork.offline(
+        new SessionV1.APIError({ message: "fetch failed", statusCode: 400, isRetryable: false }).toObject(),
+      ),
+    ).toBe(false)
+    expect(SessionNetwork.offline(new SessionV1.AbortedError({ message: "Aborted" }).toObject())).toBe(false)
+    expect(SessionNetwork.offline(new NamedError.Unknown({ message: "undefined is not a function" }).toObject())).toBe(
+      false,
+    )
+    expect(SessionNetwork.offline(undefined)).toBe(false)
+  })
+
+  test("probes the model host, else the host named in the error, else teai", () => {
+    expect(SessionNetwork.probeHost({ url: "https://openrouter.ai/api/v1" })).toBe("openrouter.ai:443")
+    expect(SessionNetwork.probeHost({ url: "", message: "getaddrinfo ENOTFOUND api.example.com" })).toBe(
+      "api.example.com:443",
+    )
+    expect(SessionNetwork.probeHost({})).toBe("api.teai.io:443")
+    expect(SessionNetwork.probeHost({ url: "http://127.0.0.1:8123/v1" })).toBe("127.0.0.1:8123")
+    expect(
+      SessionNetwork.probeHost({ url: "https://api.teai.io/v1" }, { HTTPS_PROXY: "http://proxy.corp:3128" }),
+    ).toBe("proxy.corp:3128")
+  })
+
+  test("speaks Japanese when the locale is Japanese", () => {
+    expect(SessionNetwork.waitingNote("ja")).toContain("つながったら自動で続けます")
+    expect(SessionNetwork.waitingNote("en")).toContain("continue automatically")
+  })
+
+  test("reachable is true for a listening port and false for a closed one", async () => {
+    const server = net.createServer().listen(0, "127.0.0.1")
+    await new Promise((r) => server.once("listening", r))
+    const port = (server.address() as net.AddressInfo).port
+    expect(await SessionNetwork.reachable(`127.0.0.1:${port}`)).toBe(true)
+    server.close()
+    await new Promise((r) => setTimeout(r, 50))
+    expect(await SessionNetwork.reachable(`127.0.0.1:${port}`)).toBe(false)
+    expect(await SessionNetwork.reachable("nonexistent-host-zzz.invalid", 2000)).toBe(false)
+  })
+})
+
+describe("session.retry.policy offline", () => {
+  it.live("waits for the network without using up retries, then retries at once", () =>
+    Effect.gen(function* () {
+      const notes: { attempt: number; message: string }[] = []
+      let probes = 0
+      const step = yield* Schedule.toStepWithMetadata(
+        SessionRetry.policy({
+          provider: "test",
+          parse,
+          set: (info) => Effect.sync(() => void notes.push({ attempt: info.attempt, message: info.message })),
+          // offline for the first four checks, then back
+          probe: async () => ++probes > 4,
+          probeIntervalMs: 5,
+          offlineWaitMs: 60_000,
+        }),
+      )
+      // Far more failures than RETRY_MAX_RETRIES: none of them may end the turn.
+      for (let i = 0; i < SessionRetry.RETRY_MAX_RETRIES + 3; i++) {
+        probes = 0
+        yield* step(dnsFail())
+        expect(probes).toBe(5)
+      }
+      expect(notes.length).toBe(SessionRetry.RETRY_MAX_RETRIES + 3)
+      expect(notes.every((n) => n.message === SessionNetwork.waitingNote())).toBe(true)
+      // the counter shown never climbs while only the network is missing
+      expect(new Set(notes.map((n) => n.attempt))).toEqual(new Set([1]))
+    }),
+  )
+
+  it.live("a connection error while the network is fine uses the ordinary budget", () =>
+    Effect.gen(function* () {
+      const attempts: number[] = []
+      const step = yield* Schedule.toStepWithMetadata(
+        SessionRetry.policy({
+          provider: "test",
+          parse,
+          set: (info) => Effect.sync(() => void attempts.push(info.attempt)),
+          probe: async () => true,
+          offlineWaitMs: 60_000,
+        }),
+      )
+      const exits = yield* Effect.forEach(Array.from({ length: SessionRetry.RETRY_MAX_RETRIES + 1 }), () =>
+        Effect.exit(
+          step(
+            new SessionV1.APIError({
+              message: "Cannot connect to API: ECONNREFUSED",
+              isRetryable: true,
+              responseHeaders: { "retry-after-ms": "0" },
+            }).toObject(),
+          ),
+        ),
+      )
+      expect(attempts).toStrictEqual([1, 2, 3, 4, 5])
+      expect(exits.at(-1)?._tag).toBe("Failure")
+    }),
+  )
+
+  it.live("gives up once the offline wait limit is reached", () =>
+    Effect.gen(function* () {
+      const notes: string[] = []
+      const step = yield* Schedule.toStepWithMetadata(
+        SessionRetry.policy({
+          provider: "test",
+          parse,
+          set: (info) => Effect.sync(() => void notes.push(info.message)),
+          probe: async () => false,
+          probeIntervalMs: 5,
+          offlineWaitMs: 30,
+        }),
+      )
+      yield* step(dnsFail())
+      // Past the limit the failure takes the ordinary retry path instead of waiting again.
+      yield* Effect.exit(step(dnsFail()))
+      expect(notes).toStrictEqual([SessionNetwork.waitingNote(), SessionNetwork.unstableNote()])
+    }),
+  )
+
+  it.live("SENTE_OFFLINE_WAIT_MS=0 keeps the old behaviour", () =>
+    Effect.gen(function* () {
+      let probed = false
+      const step = yield* Schedule.toStepWithMetadata(
+        SessionRetry.policy({
+          provider: "test",
+          parse,
+          set: () => Effect.void,
+          probe: async () => ((probed = true), false),
+          offlineWaitMs: 0,
+        }),
+      )
+      yield* Effect.exit(step(http503()))
+      expect(probed).toBe(false)
+      expect(SessionNetwork.maxWaitMs({ SENTE_OFFLINE_WAIT_MS: "0" })).toBe(0)
+      expect(SessionNetwork.maxWaitMs({})).toBe(12 * 60 * 60 * 1000)
+    }),
+  )
+})
+
+describe("session.retry.policy probe target", () => {
+  it.live("probes the URL the request failed on", () =>
+    Effect.gen(function* () {
+      const hosts: string[] = []
+      const step = yield* Schedule.toStepWithMetadata(
+        SessionRetry.policy({
+          provider: "test",
+          url: "https://configured.example.com/v1",
+          parse,
+          set: () => Effect.void,
+          probe: async (host) => (hosts.push(host), true),
+        }),
+      )
+      yield* Effect.exit(
+        step(
+          new SessionV1.APIError({
+            message: "Cannot connect to API: ECONNREFUSED",
+            isRetryable: true,
+            responseHeaders: { "retry-after-ms": "0" },
+            metadata: { url: "http://127.0.0.1:8123/v1/chat/completions" },
+          }).toObject(),
+        ),
+      )
+      yield* Effect.exit(
+        step(
+          new SessionV1.APIError({
+            message: "Cannot connect to API: getaddrinfo ENOTFOUND other.example.com",
+            isRetryable: true,
+            responseHeaders: { "retry-after-ms": "0" },
+          }).toObject(),
+        ),
+      )
+      expect(hosts).toStrictEqual(["127.0.0.1:8123", "configured.example.com:443"])
+    }),
+  )
+})
