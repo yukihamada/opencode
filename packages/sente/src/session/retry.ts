@@ -274,7 +274,7 @@ export function policy(opts: {
                   outageStart(now)
                   if (now - since >= limit) break
                 }
-                resent(yield* Clock.currentTimeMillis)
+                resent(Date.now()) // same clock as the resends() check above
                 return [meta.attempt, Duration.zero] as [number, Duration.Duration]
               }
             } else {

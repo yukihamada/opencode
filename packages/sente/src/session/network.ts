@@ -203,7 +203,7 @@ export function waitable(input: { url?: string; message?: string }, env: Record<
   return true
 }
 
-/** A private-network address (RFC 1918, IPv6 ULA / link-local) or a .local name. */
+/** A private-network address (RFC 1918, CGNAT / Tailscale, IPv6 ULA / link-local) or a local name. */
 export function privateHost(target: string): boolean {
   const host = split(target).host.toLowerCase()
   return (
@@ -211,6 +211,9 @@ export function privateHost(target: string): boolean {
     /^192\.168\./.test(host) ||
     /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
     /^169\.254\./.test(host) ||
+    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host) ||
+    /\.(ts\.net|lan|home\.arpa|internal)$/.test(host) ||
+    (!host.includes(".") && !host.includes(":")) ||
     /^f[cd][0-9a-f]{2}:/.test(host) ||
     /^fe80:/.test(host) ||
     host.endsWith(".local")

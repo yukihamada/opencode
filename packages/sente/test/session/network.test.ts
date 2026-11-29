@@ -230,9 +230,10 @@ describe("session.network review fixes", () => {
   })
 
   test("a server on the local network is not waited for either", () => {
-    for (const t of ["10.0.0.5:8123", "192.168.1.20:11434", "172.20.0.2:80", "[fd12::1]:443", "nas.local:8080"])
+    for (const t of ["10.0.0.5:8123", "192.168.1.20:11434", "172.20.0.2:80", "[fd12::1]:443", "nas.local:8080", "100.101.1.2:11434", "box.tail1234.ts.net:11434", "nas.lan:80", "ollama:11434"])
       expect(SessionNetwork.privateHost(t)).toBe(true)
-    for (const t of ["172.32.0.1:80", "api.teai.io:443", "8.8.8.8:443"]) expect(SessionNetwork.privateHost(t)).toBe(false)
+    for (const t of ["172.32.0.1:80", "api.teai.io:443", "8.8.8.8:443", "100.128.0.1:443", "[2001:db8::1]:443"])
+      expect(SessionNetwork.privateHost(t)).toBe(false)
     expect(SessionNetwork.waitable({ url: "http://192.168.1.20:11434/v1" }, {})).toBe(false)
   })
 
