@@ -592,6 +592,43 @@ it.instance(
 )
 
 it.instance(
+  "ask - denial message names only the denied target and the deciding rule",
+  () =>
+    Effect.gen(function* () {
+      // Shape of a real unattended run: one allow per skill directory, then a catch-all deny.
+      // The model used to receive every one of these rules on each denial (~10KB) and kept retrying.
+      const skills = Array.from({ length: 100 }, (_, i) => ({
+        permission: "external_directory",
+        pattern: `/home/u/.config/sente/skill/s${i}/*`,
+        action: "allow" as const,
+      }))
+      const err = yield* fail(
+        ask({
+          sessionID: SessionID.make("session_test"),
+          permission: "external_directory",
+          patterns: ["/tmp/runs/signals.md"],
+          metadata: {},
+          always: [],
+          ruleset: [
+            { permission: "*", pattern: "*", action: "allow" },
+            ...skills,
+            { permission: "external_directory", pattern: "*", action: "deny" },
+          ],
+        }),
+      )
+      expect(err).toBeInstanceOf(PermissionV1.DeniedError)
+      const message = (err as PermissionV1.DeniedError).message
+      expect(message).toContain("specified a rule")
+      expect(message).toContain('external_directory "/tmp/runs/signals.md"')
+      expect(message).toContain('"action":"deny"')
+      expect(message).toContain("Do not retry it")
+      expect(message).not.toContain("/skill/s0/")
+      expect(message.length).toBeLessThan(600)
+    }),
+  { git: true },
+)
+
+it.instance(
   "ask - stays pending when action is ask",
   () =>
     Effect.gen(function* () {

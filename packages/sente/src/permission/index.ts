@@ -74,9 +74,7 @@ const layer = Layer.effect(
         const rule = evaluate(request.permission, pattern, ruleset, approved)
         yield* Effect.logInfo("evaluated", { permission: request.permission, pattern, action: rule })
         if (rule.action === "deny") {
-          return yield* new PermissionV1.DeniedError({
-            ruleset: ruleset.filter((rule) => Wildcard.match(request.permission, rule.permission)),
-          })
+          return yield* new PermissionV1.DeniedError({ ruleset: [rule], permission: request.permission, pattern })
         }
         if (rule.action === "allow") continue
         needsAsk = true
