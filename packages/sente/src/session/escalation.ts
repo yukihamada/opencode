@@ -521,7 +521,10 @@ function isPermissionDenial(error: string) {
     error.includes("PermissionRejectedError") ||
     error.includes("PermissionDeniedError") ||
     error.includes("PermissionCorrectedError") ||
-    error.includes("The user rejected permission")
+    error.includes("The user rejected permission") ||
+    // PermissionV1.DeniedError stores only its message text in the tool part,
+    // which starts with this phrase and does not contain the error tag.
+    error.includes("The user has specified a rule")
   )
 }
 
