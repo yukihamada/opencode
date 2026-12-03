@@ -21,6 +21,7 @@ import { testEffect } from "../lib/effect"
 import { Tool } from "@/tool/tool"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { InstanceStore } from "@/project/instance-store"
+import { Global } from "@sente-ai/core/global"
 
 const shellLayer = Layer.mergeAll(
   LayerNode.compile(
@@ -193,6 +194,27 @@ describe("tool.shell", () => {
       }),
     ),
   )
+
+  // The Grep tool downloads ripgrep into Global.Path.bin, and the tool descriptions tell the model to
+  // run `rg` from the shell. Without that directory on PATH the shell answered "command not found: rg"
+  // (runs/20261204/sente.jsonl lines 9-10).
+  if (process.platform !== "win32")
+    it.live("finds executables Sente installed into its bin directory", () =>
+      Effect.gen(function* () {
+        const name = `sente-bin-probe-${process.pid}`
+        const file = path.join(Global.Path.bin, name)
+        yield* Effect.acquireRelease(
+          Effect.promise(async () => {
+            await Bun.write(file, "#!/bin/sh\necho probe-ok\n")
+            await Bun.$`chmod 755 ${file}`
+          }),
+          () => Effect.promise(() => Bun.file(file).delete()),
+        )
+        const result = yield* runIn(projectRoot, run({ command: name }))
+        expect(result.metadata.exit).toBe(0)
+        expect(result.metadata.output).toContain("probe-ok")
+      }),
+    )
 
   it.live("falls back from terminal-only configured shell", () =>
     Effect.gen(function* () {
