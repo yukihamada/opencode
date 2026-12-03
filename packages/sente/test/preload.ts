@@ -86,6 +86,8 @@ delete process.env["SENTE_SERVER_PASSWORD"]
 delete process.env["SENTE_SERVER_USERNAME"]
 delete process.env["SENTE_EXPERIMENTAL"]
 delete process.env["SENTE_ENABLE_EXPERIMENTAL_MODELS"]
+// A caller-set output cap changes every request's max tokens and breaks tests that expect the default.
+delete process.env["SENTE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"]
 delete process.env["OTEL_EXPORTER_OTLP_ENDPOINT"]
 delete process.env["OTEL_EXPORTER_OTLP_HEADERS"]
 delete process.env["OTEL_RESOURCE_ATTRIBUTES"]
