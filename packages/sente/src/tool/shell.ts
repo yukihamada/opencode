@@ -9,6 +9,7 @@ import { lazy } from "@/util/lazy"
 import { Language, type Node } from "web-tree-sitter"
 
 import { FSUtil } from "@sente-ai/core/fs-util"
+import { Global } from "@sente-ai/core/global"
 import { fileURLToPath } from "url"
 import { Config } from "@/config/config"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -308,6 +309,17 @@ function confinable(scan: Scan, ps: boolean) {
   )
 }
 
+// The Grep tool downloads ripgrep into Global.Path.bin when the system has none, and the tool
+// descriptions tell the model to run `rg` from the shell. Append that directory to PATH so the
+// shell finds the same binary instead of failing with "command not found: rg". Appended, so a
+// system-installed tool of the same name still wins.
+function withSenteBin(env: NodeJS.ProcessEnv) {
+  const key = Object.keys(env).find((item) => item.toUpperCase() === "PATH") ?? "PATH"
+  const current = env[key]
+  if (current?.split(path.delimiter).includes(Global.Path.bin)) return env
+  return { ...env, [key]: current ? `${current}${path.delimiter}${Global.Path.bin}` : Global.Path.bin }
+}
+
 function cmd(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv, sandbox?: string[]) {
   if (sandbox) {
     const confined = ShellSandbox.command(shell, command, sandbox)
@@ -446,10 +458,10 @@ export const ShellTool = Tool.define(
         { cwd, sessionID: ctx.sessionID, callID: ctx.callID },
         { env: {} },
       )
-      return {
+      return withSenteBin({
         ...process.env,
         ...extra.env,
-      }
+      })
     })
 
     const run = Effect.fn("ShellTool.run")(function* (
