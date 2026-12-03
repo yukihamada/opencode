@@ -1885,6 +1885,26 @@ export type McpRemoteConfig = {
  */
 export type LayoutConfig = "auto" | "stretch"
 
+export type DataPolicyMode = "off" | "warn" | "block"
+
+export type DataPolicyMaskPattern = {
+  /**
+   * Regular expression matched against outbound prompt text
+   */
+  pattern: string
+  /**
+   * Replacement applied to every match
+   */
+  replacement: string
+}
+
+export type DataPolicyConfig = {
+  mode?: DataPolicyMode
+  denyPatterns?: Array<string>
+  maskPatterns?: Array<DataPolicyMaskPattern>
+  denyPaths?: Array<string>
+}
+
 export type ImageAttachmentConfig = {
   auto_resize?: boolean
   max_width?: number
@@ -1946,6 +1966,15 @@ export type Config = {
   small_model?: string
   default_agent?: string
   subagent_depth?: number
+  resources?: {
+    max_concurrent_subagents?: number
+    disable_auto_throttle?: boolean
+    low_memory_mb?: number
+    /**
+     * Load average (1 min) per CPU core above which subagent admission shrinks. At 1.5x this value only one subagent runs. Default: 1.0.
+     */
+    load_factor?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  }
   username?: string
   mode?: {
     build?: AgentConfig
@@ -2013,6 +2042,7 @@ export type Config = {
   instructions?: Array<string>
   layout?: LayoutConfig
   permission?: PermissionConfig
+  dataPolicy?: DataPolicyConfig
   tools?: {
     [key: string]: boolean
   }
