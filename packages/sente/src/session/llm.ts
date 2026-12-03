@@ -114,6 +114,7 @@ const live: Layer.Layer<
         plugin,
         flags,
         isWorkflow,
+        dataPolicy: cfg.dataPolicy,
       })
 
       // Cost guard: reserve the prepared output ceiling and, when the
