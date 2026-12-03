@@ -34,6 +34,7 @@ import { usePromptHistory, type PromptInfo } from "../../prompt/history"
 import { computePromptTraits } from "../../prompt/traits"
 import { expandPastedTextPlaceholders, expandTrackedPastedText } from "../../prompt/part"
 import { usePromptStash } from "../../prompt/stash"
+import { deliverPrompt, sendFailureText, promptUnchanged } from "../../prompt/send"
 import { DialogStash } from "../dialog-stash"
 import { type AutocompleteRef, Autocomplete } from "./autocomplete"
 import { useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
@@ -45,18 +46,45 @@ import { createColors, createFrames } from "../../ui/spinner"
 import { useDialog } from "../../ui/dialog"
 import { DialogProvider as DialogProviderConnect } from "../dialog-provider"
 import { DialogAlert } from "../../ui/dialog-alert"
+import { DialogConfirm } from "../../ui/dialog-confirm"
 import { useToast } from "../../ui/toast"
 import { useKV } from "../../context/kv"
 import { createFadeIn } from "../../util/signal"
 import { DialogSkill } from "../dialog-skill"
+import { useLanguage } from "../../context/language"
+import { useUsageMode } from "../dialog-mode"
+import { invalidModeMessage, parseModeCommand } from "../../util/usage-mode"
+import { describeGoal, goalLabel, goalSettledNotice, readGoal, showsGoalLocally } from "../../util/goal"
+import {
+  backend as dictationBackend,
+  buildLexicon,
+  describeVoice,
+  joinTranscript,
+  parseHoldKey,
+  longEnoughToSubmit,
+  privacyNotice,
+  summarizeVoice,
+  parseVoiceCommand,
+  Recording,
+  sttLanguage,
+  unavailableReason,
+  type RecordingResult,
+  type VoiceCommand,
+  type VoiceSettings,
+} from "../../util/dictation"
+import { stopSpeaking } from "../../util/voice"
+import { spendLabel, todayCost, turnCostWithSubagents } from "../../util/spend"
 import { DialogWorkspaceUnavailable } from "../dialog-workspace-unavailable"
 import { useArgs } from "../../context/args"
-import { SENTE_BASE_MODE, useBindings, useCommandShortcut, useLeaderActive, useOpencodeKeymap } from "../../keymap"
+import { formatKeySequence, SENTE_BASE_MODE, useBindings, useKeymapSelector, useCommandShortcut, useLeaderActive, useOpencodeKeymap } from "../../keymap"
 import { useTuiConfig } from "../../config"
 import { usePromptWorkspace } from "./workspace"
 import { usePromptMove } from "./move"
 import { readLocalAttachment } from "./local-attachment"
 import { useLocation } from "../../context/location"
+import { PromptRecovery } from "./recovery"
+import { ModelPresets } from "../model-presets"
+import { modelBrowseText } from "../../util/model-browse"
 
 registerOpencodeSpinner()
 
@@ -95,11 +123,6 @@ export type PromptRef = {
   focus(): void
   submit(): void
 }
-
-const money = new Intl.NumberFormat("en-US", {
-  style: "currency",
-  currency: "USD",
-})
 
 const DRAFT_RETENTION_MIN_CHARS = 20
 
@@ -171,6 +194,8 @@ export function Prompt(props: PromptProps) {
   const dimensions = useTerminalDimensions()
   const { theme, syntax } = useTheme()
   const kv = useKV()
+  const language = useLanguage()
+  const usageMode = useUsageMode()
   const animationsEnabled = createMemo(() => kv.get("animations_enabled", true))
   const list = createMemo(() => props.placeholders?.normal ?? [])
   const shell = createMemo(() => props.placeholders?.shell ?? [])
@@ -261,9 +286,17 @@ export function Prompt(props: PromptProps) {
     return messages.findLast((m): m is UserMessage => m.role === "user")
   })
 
+  const goal = createMemo(() => (props.sessionID ? readGoal(sync.session.get(props.sessionID)?.metadata) : undefined))
+  // Tell the user when the goal loop ends, met or stopped, with the reviewer's reason.
+  createEffect(
+    on(goal, (next, previous) => {
+      const notice = goalSettledNotice(previous, next, language.current())
+      if (notice) toast.show({ ...notice, duration: 10000 })
+    }),
+  )
+
   const usage = createMemo(() => {
     if (!props.sessionID) return
-    const session = sync.session.get(props.sessionID)
     const msg = sync.data.message[props.sessionID] ?? []
     const last = msg.findLast((item): item is AssistantMessage => item.role === "assistant" && item.tokens.output > 0)
     if (!last) return
@@ -274,10 +307,20 @@ export function Prompt(props: PromptProps) {
 
     const model = sync.data.provider.find((item) => item.id === last.providerID)?.models[last.modelID]
     const pct = model?.limit.context ? `${Math.round((tokens / model.limit.context) * 100)}%` : undefined
-    const cost = session?.cost ?? 0
     return {
       context: pct ? `${Locale.number(tokens)} (${pct})` : Locale.number(tokens),
-      cost: cost > 0 ? money.format(cost) : undefined,
+      // This turn / today, in the locale's currency. The session total stays in the sidebar.
+      // The turn includes subagent sessions, which record their own cost.
+      cost: spendLabel({
+        turn: props.sessionID
+          ? turnCostWithSubagents({
+              sessionID: props.sessionID,
+              sessions: sync.data.session,
+              messages: sync.data.message,
+            })
+          : undefined,
+        today: todayCost({ sessions: sync.data.session, messages: sync.data.message, now: Date.now() }),
+      }),
     }
   })
 
@@ -513,7 +556,36 @@ export function Prompt(props: PromptProps) {
         },
       },
       {
-        title: "Skills",
+        title: "Open image attachment",
+        desc: "Open the prompt's image attachment in the system viewer",
+        name: "prompt.image.open",
+        category: "Prompt",
+        slashName: "image",
+        enabled: store.prompt.parts.some((x) => x.type === "file" && x.mime.startsWith("image/")),
+        run: async () => {
+          dialog.clear()
+          const images = store.prompt.parts.filter(
+            (x): x is Extract<typeof x, { type: "file" }> => x.type === "file" && x.mime.startsWith("image/"),
+          )
+          if (images.length === 0) return
+          const part = images[images.length - 1]
+          const match = /^data:([^;]+);base64,(.+)$/s.exec(part.url)
+          if (!match) {
+            toast.show({ variant: "error", message: "Image data is not embedded; cannot open", duration: 4000 })
+            return
+          }
+          const { writeFile } = await import("node:fs/promises")
+          const { tmpdir } = await import("node:os")
+          const { default: openExternal } = await import("open")
+          const ext = match[1].split("/")[1]?.replace("svg+xml", "svg") ?? "png"
+          const file = path.join(tmpdir(), `sente-image-${Date.now()}.${ext === "jpeg" ? "jpg" : ext}`)
+          await writeFile(file, Buffer.from(match[2], "base64"))
+          await openExternal(file)
+          toast.show({ variant: "info", message: `Opened ${part.filename ?? file}`, duration: 3000 })
+        },
+      },
+      {
+        title: language.text("スキル", "Skills"),
         name: "prompt.skills",
         category: "Prompt",
         slashName: "skills",
@@ -595,6 +667,7 @@ export function Prompt(props: PromptProps) {
     set(prompt) {
       input.setText(prompt.input)
       setStore("prompt", prompt)
+      setStore("mode", prompt.mode ?? "normal")
       restoreExtmarksFromParts(prompt.parts)
       input.gotoBufferEnd()
     },
@@ -619,6 +692,7 @@ export function Prompt(props: PromptProps) {
     if (saved && saved.prompt.input) {
       input.setText(saved.prompt.input)
       setStore("prompt", saved.prompt)
+      setStore("mode", saved.prompt.mode ?? "normal")
       restoreExtmarksFromParts(saved.prompt.parts)
       input.cursorOffset = saved.cursor
     }
@@ -626,7 +700,7 @@ export function Prompt(props: PromptProps) {
 
   onCleanup(() => {
     if (store.prompt.input) {
-      stashed = { prompt: unwrap(store.prompt), cursor: input.cursorOffset }
+      stashed = { prompt: structuredClone(unwrap({ ...store.prompt, mode: store.mode })), cursor: input.cursorOffset }
     }
     setInputTarget(undefined)
     props.ref?.(undefined)
@@ -745,6 +819,7 @@ export function Prompt(props: PromptProps) {
           stash.push({
             input: store.prompt.input,
             parts: store.prompt.parts,
+            mode: store.mode,
           })
           input.extmarks.clear()
           input.clear()
@@ -761,8 +836,12 @@ export function Prompt(props: PromptProps) {
         run: () => {
           const entry = stash.pop()
           if (entry) {
+            if (store.prompt.input || store.prompt.parts.length) {
+              stash.push({ ...store.prompt, mode: store.mode })
+            }
             input.setText(entry.input)
             setStore("prompt", { input: entry.input, parts: entry.parts })
+            setStore("mode", entry.mode ?? "normal")
             restoreExtmarksFromParts(entry.parts)
             input.gotoBufferEnd()
           }
@@ -778,8 +857,12 @@ export function Prompt(props: PromptProps) {
           dialog.replace(() => (
             <DialogStash
               onSelect={(entry) => {
+                if (store.prompt.input || store.prompt.parts.length) {
+                  stash.push({ ...store.prompt, mode: store.mode })
+                }
                 input.setText(entry.input)
                 setStore("prompt", { input: entry.input, parts: entry.parts })
+                setStore("mode", entry.mode ?? "normal")
                 restoreExtmarksFromParts(entry.parts)
                 input.gotoBufferEnd()
               }}
@@ -797,6 +880,563 @@ export function Prompt(props: PromptProps) {
     commands: stashCommands(),
   }))
 
+  // 音声入力(Claude Code の voice dictation と同じ操作)。録音と文字起こしは TUI の中だけで
+  // 行い、セッションやモデルには何も送らない。
+  // - 長押し(既定): 空欄で Space を押し続けて話し、離すと入力欄に入る。
+  //   kitty 対応端末は離した瞬間を、それ以外はキーリピートが止まった瞬間を「離した」とみなす。
+  //   話し始めを落とさないよう、最初の Space で裏で録音を始め、ただの空白だったら送らずに捨てる。
+  // - タップ: 空欄で Space を1回押して話し、もう1回押すと送信(3語以上・日本語は長さ不問)。
+  // - Ctrl+Space / <leader>v(変更可)と `/v` は、どちらのモードでも開始・確定に使える。
+  // - 録音中の Esc / Ctrl+C は取消だけに使う(作業の中断や終了には渡さない)。
+  // 日本語入力 ON の Space(全角空白)も Space として扱う。
+  const voiceSettings = createMemo((): VoiceSettings => {
+    const config = tuiConfig.voice ?? {}
+    const saved = (kv.get("voice_input", {}) ?? {}) as Partial<VoiceSettings>
+    return {
+      enabled: saved.enabled ?? config.enabled ?? process.platform === "darwin",
+      mode: saved.mode ?? config.mode ?? "hold",
+      autoSubmit: saved.autoSubmit ?? config.auto_submit ?? config.autoSubmit ?? false,
+      language: config.language,
+    }
+  })
+  // 割り当てを全部見せる(macOS は Ctrl+Space が入力ソース切替に取られていることが多い)。
+  const voiceBindings = useKeymapSelector((keymap) =>
+    keymap.getCommandBindings({ visibility: "registered", commands: ["prompt.voice"] }).get("prompt.voice"),
+  )
+  const voiceKeyLabel = () =>
+    (voiceBindings() ?? [])
+      .map((binding) => formatKeySequence(binding.sequence, tuiConfig))
+      .filter(Boolean)
+      .join(english() ? " or " : " か ") || "Ctrl+Space"
+  const voiceConsented = () => kv.get("voice_input_consent", false) === true
+  type VoiceSource = "hold" | "tap" | "toggle"
+  const [voiceUi, setVoiceUi] = createSignal<
+    { phase: "recording" | "transcribing"; source: VoiceSource; level: number; elapsed: number; partial?: string } | undefined
+  >()
+  const VOICE_KITTY_HOLD_MS = 200
+  // キーリピートが始まるまでの待ち時間。macOS の設定(リピート入力認識までの時間)+余裕。読めなければ 650ms。
+  const voiceDoubleTapMs = () => Math.min(300, Math.max(60, (dictationBackend.keyRepeatDelayMs() ?? 400) * 0.8))
+  const voiceRepeatWait = () => Math.min(2500, Math.max(650, (dictationBackend.keyRepeatDelayMs() ?? 400) + 250))
+  let voiceRecording: Recording | undefined
+  let voiceSource: VoiceSource | undefined
+  let voiceConfirmed = false
+  let voiceSilentCancel = false
+  let voiceFinishSubmit: boolean | undefined
+  let voicePending: { kitty: boolean; char: string; timer: ReturnType<typeof setTimeout> } | undefined
+  let voiceSwallow: { kitty: boolean } | undefined
+  let voiceLastSpace = 0
+  let voiceRepeatGap = 0
+  let voiceReleaseTimer: ReturnType<typeof setInterval> | undefined
+  let voiceDisposed = false
+
+  function english() {
+    return language.current() !== "ja"
+  }
+
+  function voiceCanToggle() {
+    return (
+      !!input &&
+      !input.isDestroyed &&
+      props.visible !== false &&
+      !props.disabled &&
+      dialog.stack.length === 0 &&
+      store.mode === "normal" &&
+      !auto()?.visible
+    )
+  }
+
+  function voiceCanStart() {
+    return (
+      voiceCanToggle() &&
+      input.focused &&
+      !leader() &&
+      // Space 以外の長押しキーなら、入力欄に文字があっても始められる。
+      (!!voiceHoldKey() || (store.prompt.input.trim() === "" && store.prompt.parts.length === 0))
+    )
+  }
+
+  const voiceHoldKey = createMemo(() => parseHoldKey(tuiConfig.voice?.hold_key))
+  // 長押しキーなら、押した時に入る文字(Space は空白、ほかのキーは何も入れない)。違うキーなら undefined。
+  // loose=true(長押しの最中・離した時)はキー名だけで判定する。修飾キーを先に離しても止まるように。
+  function holdChar(event: KeyEvent, loose = false) {
+    const key = voiceHoldKey()
+    if (!key) return spaceChar(event)
+    if (loose && event.name === key.name) return ""
+    const match =
+      event.name === key.name &&
+      !!event.ctrl === key.ctrl &&
+      !!event.meta === key.meta &&
+      !!event.shift === key.shift &&
+      !!event.option === key.option
+    return match ? "" : undefined
+  }
+
+  function spaceChar(event: KeyEvent) {
+    if (event.name === "space" || event.name === " " || event.sequence === " ") return " "
+    if (event.name === "　" || event.sequence === "　") return "　"
+    return undefined
+  }
+
+  // 録音を始める。visible=false は長押し判定前の先行録音(画面に出さず、外れたら捨てる)。
+  function startVoice(source: VoiceSource, visible = true) {
+    if (voiceRecording) return false
+    // 初回は送信先を説明して同意を取るまで、マイクを一切開かない。
+    if (!voiceConsented()) {
+      if (visible) askVoiceConsent(source)
+      return false
+    }
+    const reason = unavailableReason(english(), process.env, process.platform, undefined, tuiConfig.voice?.device)
+    if (reason) {
+      if (visible) toast.show({ title: "🎤", message: reason, variant: "error", duration: 8000 })
+      return false
+    }
+    const recorder = dictationBackend.findRecorder(undefined, tuiConfig.voice?.device)
+    if (!recorder) return false
+    const directory = project.instance.path().worktree || project.instance.path().directory || process.cwd()
+    const recording = new Recording({
+      recorder,
+      english: english(),
+      language: sttLanguage(voiceSettings().language) ?? sttLanguage(language.current()),
+      lexicon: buildLexicon({ directory, branch: dictationBackend.gitBranch(directory) }),
+      onLevel: (level, elapsed) => {
+        const ui = voiceUi()
+        if (ui?.phase === "recording") setVoiceUi({ ...ui, level, elapsed })
+      },
+      onTranscribing: () => {
+        const ui = voiceUi()
+        if (ui) setVoiceUi({ ...ui, phase: "transcribing" })
+      },
+      onPartial: (partial) => {
+        const ui = voiceUi()
+        if (ui) setVoiceUi({ ...ui, partial })
+      },
+      onAutoStop: () => {
+        clearInterval(voiceReleaseTimer)
+        voiceReleaseTimer = undefined
+        // 長押しのまま自動停止した時、押し続けている Space を入力欄へ漏らさない。
+        if (voiceSource === "hold") voiceSwallow = { kitty: voiceLastKitty }
+      },
+    })
+    voiceRecording = recording
+    voiceSource = source
+    voiceConfirmed = false
+    voiceSilentCancel = false
+    voiceFinishSubmit = undefined
+    void recording.result.then((result) => onVoiceResult(recording, result))
+    if (visible) confirmVoice()
+    return true
+  }
+  let voiceLastKitty = false
+
+  function confirmVoice() {
+    if (!voiceRecording || voiceConfirmed) return
+    voiceConfirmed = true
+    // Sente の声(KOE)が読み上げ中なら止める。自分の声だけを拾うため。
+    if (process.env.NODE_ENV !== "test") stopSpeaking()
+    setVoiceUi({ phase: "recording", source: voiceSource ?? "toggle", level: 0, elapsed: 0 })
+  }
+
+  let voiceAsking = false
+  function askVoiceConsent(source: VoiceSource) {
+    if (voiceAsking) return
+    voiceAsking = true
+    const text = (ja: string, en: string) => (english() ? en : ja)
+    // 長押し中に開いた時、押し続けている Space をダイアログへ渡さない。
+    if (source === "hold") voiceSwallow = { kitty: voiceLastKitty }
+    void DialogConfirm.show(
+      dialog,
+      text("音声入力を使いますか", "Use voice input?"),
+      privacyNotice(english()) +
+        text(
+          "\n\n長押しを見分けるため、空欄で Space を押した瞬間にマイクを開きます。ただの空白だった時は送らずに捨てます。\nEnter で使い始めます。",
+          "\n\nTo detect a hold, the microphone opens as soon as you press Space on an empty prompt (a plain space is discarded, never sent). Press Enter to enable.",
+        ),
+      // DialogConfirm の label は「やめる」側のボタン名。
+      text("使わない", "Not now"),
+    ).then((ok) => {
+      voiceAsking = false
+      if (voiceDisposed) return
+      if (ok) {
+        kv.set("voice_input_consent", true)
+        kv.set("voice_input", { ...((kv.get("voice_input", {}) ?? {}) as object), enabled: true })
+        if (source === "hold" || source === "tap") {
+          toast.show({
+            title: "🎤",
+            message:
+              source === "hold"
+                ? text("使えるようになりました。Space を長押しして話してください", "Ready. Hold Space and speak")
+                : text("使えるようになりました。Space を押して話してください", "Ready. Tap Space and speak"),
+            variant: "info",
+            duration: 4000,
+          })
+          return
+        }
+        setTimeout(() => startVoice(source), 0)
+        return
+      }
+      kv.set("voice_input", { ...((kv.get("voice_input", {}) ?? {}) as object), enabled: false })
+      toast.show({ title: "🎤", message: text("音声入力はオフのままです(/v on で使えます)", "Voice input stays off (/v on to enable)"), variant: "info", duration: 4000 })
+    })
+  }
+
+  // 録音を入力欄に戻せない時(入力欄が閉じた・ダイアログが開いた)、文字にして下書き(stash)へ退避する。
+  function stashVoice() {
+    const recording = voiceRecording
+    if (!recording) return
+    voiceRecording = undefined
+    voiceSource = undefined
+    voiceConfirmed = false
+    voiceFinishSubmit = undefined
+    clearInterval(voiceReleaseTimer)
+    voiceReleaseTimer = undefined
+    if (!voiceDisposed) setVoiceUi(undefined)
+    const text = (ja: string, en: string) => (english() ? en : ja)
+    void recording.finish().then((result) => {
+      if (result.type === "cancelled" || result.type === "empty") return
+      if (result.type === "error") {
+        toast.show({
+          title: "🎤",
+          message: text(`話した内容を文字にできませんでした: ${result.message}`, `Your dictation could not be transcribed: ${result.message}`),
+          variant: "error",
+          duration: 10000,
+        })
+        return
+      }
+      stash.push({ input: result.text, parts: [], mode: "normal" })
+      toast.show({
+        title: "🎤",
+        message: text(
+          `話した内容を下書きに退避しました: ${result.text.slice(0, 40)}(コマンド一覧の Stash list から戻せます)`,
+          `Your dictation was stashed: ${result.text.slice(0, 40)} (restore from Stash list in the command palette)`,
+        ),
+        variant: "info",
+        duration: 10000,
+      })
+    })
+  }
+
+  function finishVoice(tailMs: number, submitAfter?: boolean) {
+    const recording = voiceRecording
+    if (!recording) return
+    clearInterval(voiceReleaseTimer)
+    voiceReleaseTimer = undefined
+    if (submitAfter !== undefined) voiceFinishSubmit = submitAfter
+    void recording.finish(tailMs)
+  }
+
+  function cancelVoice(silent = false) {
+    const recording = voiceRecording
+    if (!recording) return
+    clearInterval(voiceReleaseTimer)
+    voiceReleaseTimer = undefined
+    voiceSilentCancel = silent
+    recording.cancel()
+  }
+
+  function onVoiceResult(recording: Recording, result: RecordingResult) {
+    if (voiceRecording !== recording) return
+    const source = voiceSource
+    const submitAfter = voiceFinishSubmit
+    const silent = voiceSilentCancel || !voiceConfirmed
+    voiceRecording = undefined
+    voiceSource = undefined
+    voiceConfirmed = false
+    voiceFinishSubmit = undefined
+    voiceSilentCancel = false
+    setVoiceUi(undefined)
+    if (voiceDisposed) return
+    const text = (ja: string, en: string) => (english() ? en : ja)
+    if (result.type === "cancelled") {
+      if (!silent)
+        toast.show({ title: "🎤", message: text("音声入力を取り消しました", "Voice input cancelled"), variant: "info", duration: 2000 })
+      return
+    }
+    if (silent) return
+    if (result.type === "error") {
+      toast.show({ title: "🎤", message: result.message, variant: "error", duration: 8000 })
+      return
+    }
+    if (result.type === "empty") {
+      toast.show({ title: "🎤", message: text("聞き取れませんでした。もう一度どうぞ", "Didn't catch that. Try again"), variant: "info", duration: 3000 })
+      return
+    }
+    if (!input || input.isDestroyed) return
+    if (result.warning) toast.show({ title: "🎤", message: result.warning, variant: "warning", duration: 8000 })
+    input.insertText(joinTranscript(input.plainText.slice(0, input.cursorOffset), result.text))
+    const send =
+      submitAfter ??
+      (source === "tap" ? longEnoughToSubmit(result.text) : voiceSettings().autoSubmit && longEnoughToSubmit(result.text))
+    // シェルモード等では自動送信しない(話した言葉がコマンドとして走らないように)。
+    if (send && store.mode === "normal") setTimeout(() => setTimeout(() => void submit(), 0), 0)
+  }
+
+  // 長押し判定の結果「ただの Space」だった: 先行録音を捨て、空白を入れる。
+  // 長押し判定の結果「ただの Space」だった: 先行録音を捨てる(空白は押した時に入れてある)。
+  function resolvePendingAsTap() {
+    const pending = voicePending
+    if (!pending) return
+    clearTimeout(pending.timer)
+    voicePending = undefined
+    if (voiceRecording && !voiceConfirmed) cancelVoice(true)
+  }
+
+  // 長押しと分かった時、押した時に入れておいた空白を取り除く(入力欄は空欄から始まっている)。
+  function removePendingChar(pending: { char: string }) {
+    if (!pending.char || !input || input.isDestroyed || input.plainText !== pending.char) return
+    input.setText("")
+    setStore("prompt", { input: "", parts: [] })
+  }
+
+  // キーリピートが途切れたら「離した」とみなす(kitty 以外の端末の長押し)。
+  function watchRepeatRelease() {
+    clearInterval(voiceReleaseTimer)
+    voiceReleaseTimer = setInterval(() => {
+      const gap = Math.min(1500, Math.max(300, voiceRepeatGap * 3))
+      if (Date.now() - voiceLastSpace > gap) finishVoice(0)
+    }, 50)
+  }
+
+  function consume(event: KeyEvent) {
+    event.preventDefault()
+    event.stopPropagation()
+  }
+
+  function onVoiceKey(event: KeyEvent) {
+    // Ctrl+Space・/v で始めた録音とタップでは、長押しキーを変えていても Space で確定できる(案内どおり)。
+    const toggleSpace = !!voiceRecording && voiceConfirmed && voiceSource !== "hold" ? spaceChar(event) : undefined
+    const char =
+      toggleSpace ??
+      holdChar(
+        event,
+        event.eventType === "release" || !!voicePending || !!voiceSwallow || (!!voiceRecording && voiceSource === "hold"),
+      )
+    const space = char !== undefined
+    const noMods = !event.ctrl && !event.meta && !event.option && !event.shift && !event.super && !event.hyper
+    // 修飾キー付きの長押しキーは、修飾キーごと一致した時点で「素の押下」とみなす。
+    const plain = voiceHoldKey() ? space : noMods
+    const release = event.eventType === "release"
+    const repeat = event.eventType === "repeat"
+    const now = Date.now()
+
+    // 長押しが自動停止した後、まだ押されている Space を捨てる。
+    if (voiceSwallow) {
+      const over = voiceSwallow.kitty ? release && space : !space || now - voiceLastSpace > 400
+      if (over) {
+        voiceSwallow = undefined
+        if (release && space) return consume(event)
+      } else if (space) {
+        voiceLastSpace = now
+        return consume(event)
+      }
+    }
+
+    // ダイアログが開いたらキーはそちらへ。録音中なら、話した内容を下書きへ退避する。
+    if (dialog.stack.length > 0) {
+      if (voicePending) {
+        clearTimeout(voicePending.timer)
+        voicePending = undefined
+      }
+      if (voiceRecording && voiceConfirmed) stashVoice()
+      else if (voiceRecording) cancelVoice(true)
+      return
+    }
+
+    // 録音中・文字起こし中
+    if (voiceRecording && voiceConfirmed) {
+      if (release) {
+        if (space && voiceSource === "hold") {
+          consume(event)
+          finishVoice(250)
+        }
+        return
+      }
+      if (event.name === "escape" || (event.ctrl && event.name === "c")) {
+        consume(event)
+        cancelVoice()
+        return
+      }
+      if (event.name === "return" && noMods) {
+        consume(event)
+        // 文字起こし中に押した Enter も「入ったら送信」として受け付ける。
+        if (voiceUi()?.phase === "recording") finishVoice(150, true)
+        else voiceFinishSubmit = true
+        return
+      }
+      if (!space) return
+      consume(event)
+      const gap = now - voiceLastSpace
+      voiceLastSpace = now
+      if (voiceSource === "hold") {
+        voiceRepeatGap = voiceRepeatGap ? (voiceRepeatGap + gap) / 2 : gap
+        return
+      }
+      // タップ・トグル: キーリピート(押し続け)は2回目の押下とみなさない。
+      if (voiceUi()?.phase !== "recording" || repeat || gap < 200) return
+      finishVoice(150, voiceSource === "tap" ? undefined : voiceSettings().autoSubmit ? undefined : false)
+      return
+    }
+
+    // 長押しの判定待ち
+    if (voicePending) {
+      if (release) {
+        if (!space) return
+        consume(event)
+        resolvePendingAsTap()
+        return
+      }
+      if (space && plain) {
+        consume(event)
+        if (voicePending.kitty) return
+        // キーリピートは「リピート開始までの時間」より前には来ない。それより速い2回目は素早い2連打。
+        if (now - voiceLastSpace < voiceDoubleTapMs()) {
+          resolvePendingAsTap()
+          if (char && input && !input.isDestroyed) input.insertText(char)
+          return
+        }
+        // kitty 以外: 2回目のスペース(=キーリピート)が来たら長押し。
+        clearTimeout(voicePending.timer)
+        removePendingChar(voicePending)
+        voicePending = undefined
+        voiceLastSpace = now
+        voiceRepeatGap = 0
+        if (voiceRecording) confirmVoice()
+        else startVoice("hold")
+        if (voiceRecording) watchRepeatRelease()
+        return
+      }
+      // 別のキー: 待っていたスペースを先に入れてから、そのキーを通す。
+      resolvePendingAsTap()
+      return
+    }
+
+    if (release || !space || !plain || !voiceSettings().enabled || !voiceCanStart()) return
+    consume(event)
+    if (repeat) return
+    voiceLastSpace = now
+    if (voiceSettings().mode === "tap") {
+      startVoice("tap")
+      return
+    }
+    // 日本語入力の全角空白は、離した合図が来ない端末があるため常にキーリピートで判定する。
+    const kitty = event.source === "kitty" && char !== "\u3000"
+    voiceLastKitty = kitty
+    startVoice("hold", false)
+    // 空白はすぐに入れる(長押しを使わない人の入力を遅らせない)。長押しと分かったら取り除く。
+    if (char && input && !input.isDestroyed) input.insertText(char)
+    const pending = {
+      kitty,
+      char,
+      timer: setTimeout(
+        () => {
+          if (!kitty) return resolvePendingAsTap()
+          voicePending = undefined
+          removePendingChar(pending)
+          if (!voiceCanStart()) return cancelVoice(true)
+          if (voiceRecording) confirmVoice()
+          else startVoice("hold")
+        },
+        kitty ? VOICE_KITTY_HOLD_MS : voiceRepeatWait(),
+      ),
+    }
+    voicePending = pending
+  }
+
+  function toggleVoice() {
+    if (voiceRecording && voiceConfirmed) {
+      if (voiceUi()?.phase === "recording") finishVoice(150, voiceSettings().autoSubmit ? undefined : false)
+      return
+    }
+    if (voicePending) return
+    if (voiceCanToggle()) startVoice("toggle")
+  }
+
+  useBindings(() => ({
+    target: inputTarget,
+    enabled: inputTarget() !== undefined && !props.disabled,
+    commands: [
+      {
+        name: "prompt.voice",
+        title: language.text("音声入力の開始・確定", "Start or finish voice input"),
+        category: "Prompt",
+        run: toggleVoice,
+      },
+    ],
+    bindings: tuiConfig.keybinds.get("prompt.voice"),
+  }))
+
+  // `/v` を入力候補から選んだ時も、サーバーへ送らずここで録音を始める。
+  useBindings(() => ({
+    enabled: !props.disabled && props.visible !== false,
+    commands: [
+      {
+        name: "prompt.voice.slash",
+        namespace: "palette",
+        title: language.text("音声入力(/v hold・tap・on・off・auto・status)", "Voice input (/v hold, tap, on, off, auto, status)"),
+        category: "Prompt",
+        slashName: "v",
+        run: () => setTimeout(toggleVoice, 0),
+      },
+    ],
+  }))
+
+  function handleVoiceCommand(command: VoiceCommand) {
+    const text = (ja: string, en: string) => (english() ? en : ja)
+    if (command.type === "invalid") {
+      toast.show({
+        title: "🎤",
+        message: text(
+          `「${command.value}」は分かりませんでした。使えるのは /v・/v hold・/v tap・/v on・/v off・/v auto on|off・/v status です`,
+          `Unknown option "${command.value}". Use /v, /v hold, /v tap, /v on, /v off, /v auto on|off, /v status`,
+        ),
+        variant: "error",
+        duration: 8000,
+      })
+      return
+    }
+    if (command.type === "stop") {
+      cancelVoice()
+      return
+    }
+    if (command.type === "status") {
+      void DialogAlert.show(dialog, text("音声入力", "Voice input"), describeVoice(voiceSettings(), english(), voiceKeyLabel(), voiceHoldKey()))
+      return
+    }
+    if (command.type === "set") {
+      // 旧版の `/v off` は「録音を止める」だった。録音中ならその意味で扱い、設定は変えない。
+      if (command.settings.enabled === false && voiceRecording) {
+        cancelVoice()
+        return
+      }
+      kv.set("voice_input", { ...((kv.get("voice_input", {}) ?? {}) as object), ...command.settings })
+      const reason = command.settings.enabled ? unavailableReason(english(), process.env, process.platform, undefined, tuiConfig.voice?.device) : undefined
+      toast.show({
+        title: "🎤",
+        message: reason ?? summarizeVoice(voiceSettings(), english()),
+        variant: reason ? "error" : "info",
+        duration: reason ? 8000 : 3000,
+      })
+      return
+    }
+    // `/v` は入力欄を空にしてから録音を始める(終わり方は Ctrl+Space と同じ)。
+    setTimeout(toggleVoice, 0)
+  }
+
+  onMount(() => {
+    // 本体のキー割り当て(Ctrl+C で終了・Esc で中断など)より先に受け取り、使ったキーはそこで止める。
+    const offPress = keymap.intercept("key", ({ event }) => onVoiceKey(event), { priority: 1000 })
+    const offRelease = keymap.intercept("key", ({ event }) => onVoiceKey(event), { priority: 1000, release: true })
+    onCleanup(() => {
+      voiceDisposed = true
+      if (voicePending) clearTimeout(voicePending.timer)
+      voicePending = undefined
+      // 権限確認などで入力欄が画面から外れた時、話していた内容を捨てずに下書きへ退避する。
+      if (voiceRecording && voiceConfirmed) stashVoice()
+      else cancelVoice(true)
+      offPress()
+      offRelease()
+    })
+  })
+
   useBindings(() => {
     return {
       target: inputTarget,
@@ -812,6 +1452,28 @@ export function Prompt(props: PromptProps) {
       bindings: tuiConfig.keybinds.get("prompt.clear"),
     }
   })
+
+  const presetArrows = () =>
+    inputTarget() !== undefined && !props.disabled && props.visible !== false &&
+    dialog.stack.length === 0 && store.mode === "normal" && !auto()?.visible &&
+    local.model.presets().length > 0 && store.prompt.parts.length === 0
+
+  useBindings(() => ({
+    target: inputTarget,
+    enabled: presetArrows() && store.prompt.input === "",
+    bindings: [
+      { key: "left", desc: modelBrowseText().previous, group: "Prompt", cmd: () => local.model.cyclePreset(-1) },
+      { key: "right", desc: modelBrowseText().next, group: "Prompt", cmd: () => local.model.cyclePreset(1) },
+    ],
+  }))
+
+  useBindings(() => ({
+    target: inputTarget,
+    enabled: presetArrows() && store.prompt.input !== "",
+    bindings: [
+      { key: "right", desc: modelBrowseText().next, group: "Prompt", cmd: () => local.model.cyclePreset(1) },
+    ],
+  }))
 
   useBindings(() => {
     return {
@@ -939,6 +1601,15 @@ export function Prompt(props: PromptProps) {
     submitting = true
     try {
       return await submitInner()
+    } catch (error) {
+      move.finishSubmit()
+      const text = sendFailureText()
+      toast.show({
+        title: text.title,
+        message: `${errorMessage(error)}\n${text.retained}`,
+        variant: "error",
+      })
+      return false
     } finally {
       submitting = false
     }
@@ -957,12 +1628,54 @@ export function Prompt(props: PromptProps) {
     if (props.disabled) return false
     if (workspace.creating() || move.creating()) return false
     if (auto()?.visible) return false
-    if (!store.prompt.input) return false
+    if (!store.prompt.input.trim()) return false
     const agent = local.agent.current()
     if (!agent) return false
     const trimmed = store.prompt.input.trim()
     if (trimmed === "exit" || trimmed === "quit" || trimmed === ":q") {
       void exit()
+      return true
+    }
+    // `/mode 節約` 等はサーバのコマンドではなく手元で設定を切り替える(引数なしはダイアログと同じ表示)。
+    const modeCommand = parseModeCommand(trimmed)
+    if (modeCommand) {
+      if (modeCommand.type === "set") void usageMode.set(modeCommand.mode)
+      if (modeCommand.type === "show") usageMode.showStatus()
+      if (modeCommand.type === "invalid")
+        toast.show({ variant: "error", message: invalidModeMessage(modeCommand.value, language.current()) })
+      history.append(structuredClone(unwrap({ ...store.prompt, mode: store.mode })))
+      input.extmarks.clear()
+      input.clear()
+      setStore("prompt", { input: "", parts: [] })
+      setStore("extmarkToPartIndex", new Map())
+      return true
+    }
+    // `/goal`(表示)は手元で出す。設定・resume・clear はサーバーの goal コマンドへ送る
+    // (clear は実行中のターンも止め、metadata は goal キーだけ更新される)。
+    const goalSession = props.sessionID ? sync.session.get(props.sessionID) : undefined
+    if (
+      showsGoalLocally(
+        trimmed,
+        sync.data.command.find((command) => command.name === "goal"),
+        Boolean(readGoal(goalSession?.metadata)),
+      )
+    ) {
+      toast.show({ variant: "info", message: describeGoal(readGoal(goalSession?.metadata), language.current()), duration: 8000 })
+      history.append(structuredClone(unwrap({ ...store.prompt, mode: store.mode })))
+      input.extmarks.clear()
+      input.clear()
+      setStore("prompt", { input: "", parts: [] })
+      setStore("extmarkToPartIndex", new Map())
+      return true
+    }
+    // `/v` 系(音声入力)もサーバーへ送らず手元で処理する。
+    const voiceCommand = parseVoiceCommand(trimmed)
+    if (voiceCommand) {
+      input.extmarks.clear()
+      input.clear()
+      setStore("prompt", { input: "", parts: [] })
+      setStore("extmarkToPartIndex", new Map())
+      handleVoiceCommand(voiceCommand)
       return true
     }
     const selectedModel = local.model.current()
@@ -987,13 +1700,24 @@ export function Prompt(props: PromptProps) {
     }
 
     const variant = local.model.variant.current()
+    // Capture before session/workspace creation yields to further typing.
+    const prompt = structuredClone(unwrap({ ...store.prompt, mode: store.mode }))
+    const inputText = expandTrackedPastedText(
+      prompt.input,
+      input.extmarks.getAllForTypeId(promptPartTypeId).flatMap((extmark) => {
+        const partIndex = store.extmarkToPartIndex.get(extmark.id)
+        const part = partIndex === undefined ? undefined : prompt.parts[partIndex]
+        if (part?.type !== "text") return []
+        return [{ start: extmark.start, end: extmark.end, text: part.text }]
+      }),
+    )
     let sessionID = props.sessionID
     let finishMoveProgress = false
     if (sessionID == null) {
       const selectedWorkspace = workspace.selection()
       const workspaceID = selectedWorkspace?.type === "existing" ? selectedWorkspace.workspaceID : undefined
 
-      const directory = await move.getDirectory(store.prompt.input)
+      const directory = await move.getDirectory(prompt.input)
       if (move.pending() && !directory) return false
       finishMoveProgress = Boolean(move.progress())
 
@@ -1009,35 +1733,12 @@ export function Prompt(props: PromptProps) {
       })
 
       if (res.error) {
-        if (finishMoveProgress) move.finishSubmit()
-        console.log("Creating a session failed:", res.error)
-
-        toast.show({
-          message: "Creating a session failed. Open console for more details.",
-          variant: "error",
-        })
-
-        return true
+        throw res.error
       }
 
       sessionID = res.data.id
     }
 
-    const inputText = expandTrackedPastedText(
-      store.prompt.input,
-      input.extmarks.getAllForTypeId(promptPartTypeId).flatMap((extmark) => {
-        const partIndex = store.extmarkToPartIndex.get(extmark.id)
-        const part = partIndex === undefined ? undefined : store.prompt.parts[partIndex]
-        if (part?.type !== "text") return []
-        return [{ start: extmark.start, end: extmark.end, text: part.text }]
-      }),
-    )
-
-    // Filter out text parts (pasted content) since they're now expanded inline
-    const nonTextParts = store.prompt.parts.filter((part) => part.type !== "text")
-
-    // Capture mode before it gets reset
-    const currentMode = store.mode
     const editorSelection = editorContext()
     const editorParts =
       editorSelection && editor.labelState() === "pending"
@@ -1056,79 +1757,44 @@ export function Prompt(props: PromptProps) {
           ]
         : []
 
-    if (store.mode === "shell") {
-      move.startSubmit()
-      void sdk.client.session.shell({
+    move.startSubmit()
+    void deliverPrompt(
+      sdk.client,
+      {
         sessionID,
+        prompt,
+        text: inputText,
         agent: agent.name,
-        model: {
-          providerID: selectedModel.providerID,
-          modelID: selectedModel.modelID,
-        },
-        command: inputText,
-      })
-      setStore("mode", "normal")
-    } else if (
-      inputText.startsWith("/") &&
-      sync.data.command.some((x) => x.name === inputText.split("\n")[0].split(" ")[0].slice(1))
-    ) {
-      move.startSubmit()
-      // Parse command from first line, preserve multi-line content in arguments
-      const firstLineEnd = inputText.indexOf("\n")
-      const firstLine = firstLineEnd === -1 ? inputText : inputText.slice(0, firstLineEnd)
-      const [command, ...firstLineArgs] = firstLine.split(" ")
-      const restOfInput = firstLineEnd === -1 ? "" : inputText.slice(firstLineEnd + 1)
-      const args = firstLineArgs.join(" ") + (restOfInput ? "\n" + restOfInput : "")
-
-      void sdk.client.session.command({
-        sessionID,
-        command: command.slice(1),
-        arguments: args,
-        agent: agent.name,
-        model: `${selectedModel.providerID}/${selectedModel.modelID}`,
+        model: selectedModel,
         variant,
-        parts: nonTextParts.filter((x) => x.type === "file"),
+        commands: sync.data.command.map((command) => command.name),
+        editorParts,
+      },
+      stash,
+    ).then((result) => {
+      if (result.sent) {
+        if (result.editorSent && editorContext() === editorSelection) editor.markSelectionSent()
+        return
+      }
+      const text = sendFailureText()
+      toast.show({
+        title: text.title,
+        message: `${errorMessage(result.error)}\n${text.saved}`,
+        variant: "error",
+        duration: 10000,
       })
-    } else {
-      move.startSubmit()
-      sdk.client.session
-        .prompt(
-          {
-            sessionID,
-            ...selectedModel,
-            agent: agent.name,
-            model: selectedModel,
-            variant,
-            parts: [
-              ...editorParts,
-              {
-                type: "text",
-                text: inputText,
-              },
-              ...nonTextParts,
-            ],
-          },
-          { throwOnError: true },
-        )
-        .catch((error) => {
-          toast.show({
-            title: "Failed to send prompt",
-            message: errorMessage(error),
-            variant: "error",
-          })
-        })
-      if (editorParts.length > 0) editor.markSelectionSent()
+    })
+    history.append(prompt)
+    if (
+      !input.isDestroyed &&
+      promptUnchanged(prompt, { input: input.plainText, parts: store.prompt.parts, mode: store.mode })
+    ) {
+      input.extmarks.clear()
+      input.clear()
+      setStore("prompt", { input: "", parts: [] })
+      setStore("extmarkToPartIndex", new Map())
+      setStore("mode", "normal")
     }
-    history.append({
-      ...store.prompt,
-      mode: currentMode,
-    })
-    input.extmarks.clear()
-    setStore("prompt", {
-      input: "",
-      parts: [],
-    })
-    setStore("extmarkToPartIndex", new Map())
     props.onSubmit?.()
 
     // temporary hack to make sure the message is sent
@@ -1141,7 +1807,6 @@ export function Prompt(props: PromptProps) {
         })
       }, 50)
     }
-    input.clear()
     if (finishMoveProgress) move.finishSubmit()
     return true
   }
@@ -1348,6 +2013,15 @@ export function Prompt(props: PromptProps) {
   return (
     <>
       <box ref={(r: BoxRenderable) => (anchor = r)} visible={props.visible !== false} width="100%">
+        <PromptRecovery
+          sessionID={props.sessionID}
+          enabled={props.visible !== false && !props.disabled}
+          current={() => ({ input: input.plainText, parts: store.prompt.parts, mode: store.mode })}
+          onRestore={(prompt) => {
+            ref.set(prompt)
+            input.focus()
+          }}
+        />
         <box
           width="100%"
           border={["left"]}
@@ -1382,7 +2056,7 @@ export function Prompt(props: PromptProps) {
                 setCursorVersion((value) => value + 1)
               }}
               onCursorChange={() => setCursorVersion((value) => value + 1)}
-              onKeyDown={(e: { preventDefault(): void }) => {
+              onKeyDown={(e) => {
                 if (props.disabled) {
                   e.preventDefault()
                   return
@@ -1441,6 +2115,56 @@ export function Prompt(props: PromptProps) {
               cursorStyle={tuiConfig.cursor}
               syntaxStyle={syntax()}
             />
+            <Show when={voiceUi()}>
+              {(ui) => {
+                const meter = () => {
+                  const bars = "▁▂▃▄▅▆▇█"
+                  return bars[Math.max(0, Math.min(bars.length - 1, Math.round(ui().level * (bars.length - 1))))]
+                }
+                const clock = () => {
+                  const seconds = Math.floor(ui().elapsed / 1000)
+                  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`
+                }
+                const hint = () => {
+                  const t = (ja: string, en: string) => (english() ? en : ja)
+                  if (ui().source === "hold") return t("離すと確定 · Esc で取消", "release to insert · Esc to cancel")
+                  const key = voiceHoldKey()?.label ?? "Space"
+                  if (ui().source === "tap") return t(`${key} で送信 · Esc で取消`, `${key} to send · Esc to cancel`)
+                  return t(`${voiceKeyLabel()} か Space で確定 · Enter で送信 · Esc で取消`, `${voiceKeyLabel()} or Space to finish · Enter to send · Esc to cancel`)
+                }
+                // 録音中に先に文字になった分。長い時は末尾だけ見せる。
+                const partial = () => {
+                  const text = ui().partial ?? ""
+                  return text.length > 60 ? "…" + text.slice(-60) : text
+                }
+                return (
+                  <>
+                    <Show
+                      when={ui().phase === "recording"}
+                      fallback={<text fg={theme.textMuted}>{english() ? "🎤 Transcribing…" : "🎤 文字起こし中…"}</text>}
+                    >
+                      <text>
+                        <span style={{ fg: theme.error, bold: true }}>●</span>
+                        <span style={{ fg: theme.text }}>{english() ? " Listening " : " 録音中 "}</span>
+                        <span style={{ fg: theme.textMuted }}>{clock()} </span>
+                        <span style={{ fg: theme.success }}>{meter()}</span>
+                        <span style={{ fg: theme.textMuted }}> {hint()}</span>
+                      </text>
+                    </Show>
+                    <Show when={partial()}>
+                      <text fg={theme.textMuted}>{partial()}</text>
+                    </Show>
+                  </>
+                )
+              }}
+            </Show>
+            <Show when={store.mode === "normal" && props.visible !== false}>
+              <ModelPresets
+                disabled={props.disabled}
+                typing={store.prompt.input !== "" || store.prompt.parts.length > 0}
+                onSelect={() => input.focus()}
+              />
+            </Show>
             <box flexDirection="row" flexShrink={0} paddingTop={1} gap={1} justifyContent="space-between">
               <box flexDirection="row" gap={1}>
                 <Show when={local.agent.current()} fallback={<box height={1} />}>
@@ -1549,7 +2273,7 @@ export function Prompt(props: PromptProps) {
                       onMount(() => {
                         const timer = setInterval(() => {
                           const next = retry()?.next
-                          if (next) setSeconds(Math.round((next - Date.now()) / 1000))
+                          setSeconds(next ? Math.round((next - Date.now()) / 1000) : 0)
                         }, 1000)
 
                         onCleanup(() => {
@@ -1560,7 +2284,7 @@ export function Prompt(props: PromptProps) {
                         const r = retry()
                         if (!r) return
                         if (isTruncated()) {
-                          void DialogAlert.show(dialog, "Retry Error", r.message)
+                          void DialogAlert.show(dialog, "Retrying", r.message)
                         }
                       }
 
@@ -1569,15 +2293,16 @@ export function Prompt(props: PromptProps) {
                         if (!r) return ""
                         const baseMessage = message()
                         const truncatedHint = isTruncated() ? " (click to expand)" : ""
+                        // A retry is Sente handling a hiccup on its own, not a failure: show it as a quiet
+                        // status (muted, no attempt counter) and only the countdown when there is one.
                         const duration = formatDuration(seconds())
-                        const retryInfo = ` [retrying ${duration ? `in ${duration} ` : ""}attempt #${r.attempt}]`
-                        return baseMessage + truncatedHint + retryInfo
+                        return baseMessage + truncatedHint + (duration ? ` · ${duration}` : "")
                       }
 
                       return (
                         <Show when={retry()}>
                           <box onMouseUp={handleMessageClick}>
-                            <text fg={theme.error}>{retryText()}</text>
+                            <text fg={theme.textMuted}>{retryText()}</text>
                           </box>
                         </Show>
                       )
@@ -1654,6 +2379,9 @@ export function Prompt(props: PromptProps) {
           </Switch>
           <Show when={status().type !== "retry"}>
             <box gap={2} flexDirection="row">
+              <Show when={goalLabel(goal(), language.current())}>
+                {(label) => <text fg={theme.accent}>{label()}</text>}
+              </Show>
               <Show when={editorContextLabelState() !== "none" ? editorFileLabelDisplay() : undefined}>
                 {(file) => (
                   <text fg={editorContextLabelState() === "pending" ? theme.secondary : theme.textMuted}>{file()}</text>

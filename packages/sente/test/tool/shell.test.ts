@@ -341,6 +341,25 @@ describe("tool.shell permissions", () => {
     ),
   )
 
+  each("does not ask for external_directory when cd targets a missing path", () =>
+    runIn(
+      projectRoot,
+      Effect.gen(function* () {
+        const err = new Error("stop after permission")
+        const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+        const result = yield* run(
+          {
+            command: "cd /sente-missing-dir-repro",
+          },
+          capture(requests, err),
+        )
+        // The shell itself fails; the point is that no permission was requested for `/`.
+        expect(result.metadata.exit).not.toBe(0)
+        expect(requests.filter((r) => r.permission === "external_directory")).toEqual([])
+      }),
+    ),
+  )
+
   if (process.platform === "win32") {
     if (bash) {
       it.live("asks for nested bash command permissions [bash]", () =>
@@ -1195,5 +1214,28 @@ describe("tool.shell truncation", () => {
         expect(lines[lineCount - 1]).toBe(String(lineCount))
       }),
     ),
+  )
+})
+
+describe("tool.shell secret redaction", () => {
+  it.live("a credentials file printed by a command never reaches the tool output or live preview", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped()
+      const secret = "te_" + "c32a".repeat(8)
+      yield* Effect.promise(() => Bun.write(path.join(tmp, "credentials"), `TEAI_API_KEY=${secret}\n`))
+      yield* runIn(
+        tmp,
+        Effect.gen(function* () {
+          const previews: unknown[] = []
+          const result = yield* run(
+            // The exact command shape that leaked the key on 2026-09-25.
+            { command: "awk -F'[:,]' '{print $1}' credentials", workdir: tmp },
+            { ...ctx, metadata: (input) => Effect.sync(() => void previews.push(input)) },
+          )
+          expect(result.output).toContain("TEAI_API_KEY=te_c32ac…[REDACTED]")
+          expect(JSON.stringify({ result, previews })).not.toContain(secret)
+        }),
+      )
+    }),
   )
 })

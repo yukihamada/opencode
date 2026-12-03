@@ -9,6 +9,7 @@ import path from "path"
 import z from "zod"
 import type { Agent } from "../../src/agent/agent"
 import { Provider } from "@/provider/provider"
+import { Permission } from "@/permission"
 
 import { Session } from "@/session/session"
 import { LLM } from "../../src/session/llm"
@@ -173,6 +174,7 @@ const root = LayerNode.group([
   Database.node,
   EventV2Bridge.node,
   SessionStatus.node,
+  Permission.node,
   CrossSpawnSpawner.node,
 ])
 const replacements = [
@@ -805,6 +807,61 @@ it.live("session.processor effect tests compact on structured context overflow",
   ),
 )
 
+it.live("session.processor effect tests compact on 413 payload too large without announcing an error", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const events = yield* EventV2Bridge.Service
+
+        yield* llm.error(413, "Payload Too Large")
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "too large")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const errs: string[] = []
+        const off = yield* events.listen((evt) => {
+          if (evt.type !== Session.Event.Error.type) return Effect.void
+          const data = evt.data as typeof Session.Event.Error.data.Type
+          if (data.sessionID !== chat.id || !data.error) return Effect.void
+          errs.push(data.error.name)
+          return Effect.void
+        })
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies SessionV1.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "too large" }],
+          tools: {},
+        })
+        yield* off
+
+        expect(value).toBe("compact")
+        expect(yield* llm.calls).toBe(1)
+        expect(handle.message.error).toBeUndefined()
+        // 自動コンパクションで続くので、利用者にはエラーとして知らせない
+        expect(errs).toEqual([])
+      }),
+    { config: (url) => providerCfg(url) },
+  ),
+)
+
 it.live("session.processor effect tests complete AI SDK tool calls when native flag is off", () =>
   provideTmpdirServer(
     ({ dir, llm }) =>
@@ -865,6 +922,230 @@ it.live("session.processor effect tests complete AI SDK tool calls when native f
         expect(call.state.metadata).toEqual({ source: "test" })
         expect(call.state.time.start).toBeDefined()
         expect(call.state.time.end).toBeDefined()
+      }),
+    { config: (url) => providerCfg(url) },
+  ),
+)
+
+for (const scenario of [
+  { name: "detects failed tools across assistant turns", fails: true, action: "deny", boundary: "none", stops: true },
+  { name: "allows failed repetitions when permitted", fails: true, action: "allow", boundary: "none", stops: false },
+  { name: "gates successful repetitions", fails: false, action: "deny", boundary: "none", stops: true },
+  { name: "allows successful polling when permitted", fails: false, action: "allow", boundary: "none", stops: false },
+  { name: "resets on changed input", fails: true, action: "deny", boundary: "input", stops: false },
+  { name: "resets on changed tool", fails: true, action: "deny", boundary: "tool", stops: false },
+  { name: "isolates new user messages", fails: true, action: "deny", boundary: "user", stops: false },
+  { name: "isolates sessions", fails: true, action: "deny", boundary: "session", stops: false },
+  { name: "reads beyond a history page", fails: true, action: "deny", boundary: "page", stops: true },
+  // The default "ask" no longer opens a dialog; the repeat guard below handles loops instead.
+  { name: "does not ask by default", fails: true, action: "ask", boundary: "none", stops: false },
+  {
+    name: "does not ask by default for successful repetitions",
+    fails: false,
+    action: "ask",
+    boundary: "none",
+    stops: false,
+  },
+] as const) {
+  it.live(`session.processor doom_loop ${scenario.name}`, () =>
+    provideTmpdirServer(
+      ({ dir, llm }) =>
+        Effect.gen(function* () {
+          const { processors, session, provider } = yield* boot()
+          const chat = yield* session.create({})
+          const parent = yield* user(chat.id, "retry lookup")
+          const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+          const outcomes: SessionProcessor.Result[] = []
+          const calls: SessionV1.ToolPart[] = []
+          let executions = 0
+          let current = parent
+          const permission = yield* Permission.Service
+          const events = yield* EventV2Bridge.Service
+          const requests: string[] = []
+          const off = yield* events.listen((event) => {
+            if (event.type !== Permission.Event.Asked.type) return Effect.void
+            const request = event.data as typeof Permission.Event.Asked.data.Type
+            if (request.sessionID !== chat.id) return Effect.void
+            requests.push(request.permission)
+            expect(request.patterns).toEqual(["lookup"])
+            expect(request.metadata).toEqual({ tool: "lookup", input: { query: "weather" } })
+            return permission.reply({ requestID: request.id, reply: "reject" }).pipe(Effect.orDie)
+          })
+
+          for (let turn = 0; turn < 4; turn++) {
+            if (turn === 2 && scenario.boundary === "user") current = yield* user(chat.id, "try again")
+            if (turn === 2 && scenario.boundary === "session") {
+              const other = yield* session.create({})
+              current = yield* user(other.id, "retry lookup")
+            }
+            if (turn === 2 && scenario.boundary === "page") {
+              for (let index = 0; index < 51; index++) {
+                const msg = yield* assistant(current.sessionID, current.id, path.resolve(dir))
+                yield* session.updatePart({
+                  id: PartID.ascending(),
+                  messageID: msg.id,
+                  sessionID: current.sessionID,
+                  type: "text",
+                  text: "still working",
+                })
+              }
+            }
+            const query = scenario.boundary === "input" && turn >= 2 ? "forecast" : "weather"
+            const name = scenario.boundary === "tool" && turn >= 2 ? "search" : "lookup"
+            yield* llm.push(reply().text("trying lookup").tool(name, { query }))
+            const msg = yield* assistant(current.sessionID, current.id, path.resolve(dir))
+            const handle = yield* processors.create({ assistantMessage: msg, sessionID: current.sessionID, model: mdl })
+            const outcome = yield* handle.process({
+              user: current as SessionV1.User,
+              sessionID: current.sessionID,
+              model: mdl,
+              agent: agent(),
+              system: [],
+              messages: [{ role: "user", content: "retry lookup" }],
+              tools: {
+                [name]: tool({
+                  description: "Look up information",
+                  inputSchema: z.object({ query: z.string() }),
+                  execute: async ({ query }) => {
+                    executions++
+                    if (scenario.fails) throw new Error(`lookup failed: ${query}`)
+                    return { title: "Lookup", output: query, metadata: {} }
+                  },
+                }),
+              },
+            })
+            outcomes.push(outcome)
+            calls.push(...(yield* MessageV2.parts(msg.id)).filter((part) => part.type === "tool"))
+            if (outcome === "stop") break
+          }
+
+          yield* off
+          expect(requests).toEqual([])
+          expect(outcomes).toEqual(
+            scenario.stops ? ["continue", "continue", "stop"] : ["continue", "continue", "continue", "continue"],
+          )
+          expect(yield* llm.calls).toBe(scenario.stops ? 3 : 4)
+          expect(executions).toBe(scenario.stops ? 3 : 4)
+          expect(calls.slice(0, 2).map((part) => part.state.status)).toEqual(
+            scenario.fails ? ["error", "error"] : ["completed", "completed"],
+          )
+          expect(new Set(calls.map((part) => part.messageID)).size).toBe(scenario.stops ? 3 : 4)
+        }),
+      { config: (url) => ({ ...providerCfg(url), permission: { doom_loop: scenario.action } }) },
+    ),
+  )
+}
+
+// Incident 2026-10-28: a subagent read the same 6 PDFs in a cycle ~150 times each in one turn.
+// The consecutive doom_loop check never saw 3 identical calls in a row, so nothing stopped it.
+it.live("session.processor repeat guard answers a cycle of identical calls with an error, then stops", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "read the files")
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const permission = yield* Permission.Service
+        const events = yield* EventV2Bridge.Service
+        const requests: string[] = []
+        const off = yield* events.listen((event) => {
+          if (event.type !== Permission.Event.Asked.type) return Effect.void
+          const request = event.data as typeof Permission.Event.Asked.data.Type
+          requests.push(request.permission)
+          return permission.reply({ requestID: request.id, reply: "reject" }).pipe(Effect.orDie)
+        })
+        const outcomes: SessionProcessor.Result[] = []
+        const calls: SessionV1.ToolPart[] = []
+        for (let step = 0; step < 20; step++) {
+          const file = ["a.pdf", "b.pdf"][step % 2]
+          yield* llm.push(reply().tool("lookup", { query: file }))
+          const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+          const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+          const outcome = yield* handle.process({
+            user: parent as SessionV1.User,
+            sessionID: chat.id,
+            model: mdl,
+            agent: agent(),
+            system: [],
+            messages: [{ role: "user", content: "read the files" }],
+            tools: {
+              lookup: tool({
+                description: "Look up information",
+                inputSchema: z.object({ query: z.string() }),
+                execute: async ({ query }) => ({ title: "Lookup", output: `content of ${query}`, metadata: {} }),
+              }),
+            },
+          })
+          outcomes.push(outcome)
+          calls.push(...(yield* MessageV2.parts(msg.id)).filter((part) => part.type === "tool"))
+          if (outcome === "stop") break
+        }
+        yield* off
+
+        expect(requests).toEqual([])
+        // a.pdf is called at steps 0,2,4,6,8,10: the 3rd identical result is an error, the 6th stops.
+        expect(outcomes.length).toBe(11)
+        expect(outcomes.at(-1)).toBe("stop")
+        expect(calls.map((part) => part.state.status)).toEqual([
+          "completed",
+          "completed",
+          "completed",
+          "completed",
+          "error",
+          "error",
+          "error",
+          "error",
+          "error",
+          "error",
+          "error",
+        ])
+        const third = calls[4]
+        if (third.state.status !== "error") return
+        expect(third.state.error).toContain("Repeated call: lookup was called 3 times")
+        const last = calls[10]
+        if (last.state.status !== "error") return
+        expect(last.state.error).toContain("The turn was stopped")
+      }),
+    { config: (url) => providerCfg(url) },
+  ),
+)
+
+it.live("session.processor repeat guard lets a repeated call through when its result changes", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "poll")
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const statuses: string[] = []
+        let polls = 0
+        for (let step = 0; step < 8; step++) {
+          yield* llm.push(reply().tool("lookup", { query: "ci" }))
+          const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+          const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+          const outcome = yield* handle.process({
+            user: parent as SessionV1.User,
+            sessionID: chat.id,
+            model: mdl,
+            agent: agent(),
+            system: [],
+            messages: [{ role: "user", content: "poll" }],
+            tools: {
+              lookup: tool({
+                description: "Look up information",
+                inputSchema: z.object({ query: z.string() }),
+                execute: async () => ({ title: "Lookup", output: `poll ${polls++}`, metadata: {} }),
+              }),
+            },
+          })
+          expect(outcome).toBe("continue")
+          statuses.push(
+            ...(yield* MessageV2.parts(msg.id)).flatMap((part) => (part.type === "tool" ? [part.state.status] : [])),
+          )
+        }
+        expect(statuses).toEqual(Array(8).fill("completed"))
       }),
     { config: (url) => providerCfg(url) },
   ),

@@ -8,6 +8,7 @@ import { mergeDeep } from "remeda"
 import { Global } from "@sente-ai/core/global"
 import fsNode from "fs/promises"
 import { Flag } from "@sente-ai/core/flag/flag"
+import { UsageMode } from "@sente-ai/core/usage-mode"
 import { Auth } from "../auth"
 import { Env } from "../env"
 import { applyEdits, modify } from "jsonc-parser"
@@ -40,7 +41,42 @@ import { withTransientReadRetry } from "@/util/effect-http-client"
 // Custom merge function that concatenates array fields instead of replacing them
 // Keep remeda's deep conditional merge type out of hot config-loading paths; TS profiling showed it dominates here.
 function mergeConfig(target: Info, source: Info): Info {
-  return mergeDeep(target, source) as Info
+  const merged = mergeDeep(target, source) as Info
+  if (target.permission !== undefined && source.permission !== undefined) {
+    merged.permission = mergePermission(target.permission, source.permission) as Info["permission"]
+  }
+  if (target.agent && source.agent) {
+    for (const [name, agent] of Object.entries(source.agent)) {
+      const lower = target.agent[name]?.permission
+      if (lower === undefined || agent?.permission === undefined || !merged.agent?.[name]) continue
+      merged.agent[name] = { ...merged.agent[name], permission: mergePermission(lower, agent.permission) as never }
+    }
+  }
+  return merged
+}
+
+/**
+ * Merge permission config so the higher-precedence side really wins.
+ *
+ * Rules are evaluated last-match-wins, which makes key order part of the
+ * meaning. A plain deep merge keeps the lower file's position for every key
+ * both files define, so a later file's `"*": "ask"` lands *after* its own
+ * `bash` rules whenever an earlier file already mentioned `bash`, and silently
+ * overrides them. Here every key of `source` is placed after the keys only
+ * `target` has, in `source`'s own order — at the top level and inside each
+ * pattern map.
+ */
+export function mergePermission(target: unknown, source: unknown): unknown {
+  if (source === undefined) return target
+  if (!isRecord(target) || !isRecord(source)) return source
+  const result: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(target)) {
+    if (!(key in source)) result[key] = value
+  }
+  for (const [key, value] of Object.entries(source)) {
+    result[key] = mergePermission(target[key], value)
+  }
+  return result
 }
 
 function mergeConfigConcatArrays(target: Info, source: Info): Info {
@@ -120,6 +156,17 @@ type State = {
   directories: string[]
   deps: Fiber.Fiber<void>[]
   consoleState: ConsoleState
+}
+
+/**
+ * Parses a token count for SENTE_MAX_CONTEXT: plain integers, `k`/`m` suffixes
+ * and 万 (10,000), e.g. "256000", "256k", "1m", "25.6万". "0" disables the cap.
+ */
+export function parseContextSize(input: string) {
+  const match = /^([0-9]+(?:\.[0-9]+)?)\s*(k|m|万)?$/i.exec(input.trim().replaceAll(/[,_]/g, ""))
+  if (!match) return undefined
+  const unit = match[2]?.toLowerCase()
+  return Math.round(Number(match[1]) * (unit === "k" ? 1_000 : unit === "m" ? 1_000_000 : unit === "万" ? 10_000 : 1))
 }
 
 export interface Interface {
@@ -560,7 +607,7 @@ const layer = Layer.effect(
 
         if (Flag.SENTE_PERMISSION) {
           try {
-            result.permission = mergeDeep(result.permission ?? {}, JSON.parse(Flag.SENTE_PERMISSION))
+            result.permission = mergePermission(result.permission ?? {}, JSON.parse(Flag.SENTE_PERMISSION)) as Info["permission"]
           } catch (err) {
             yield* Effect.logWarning("SENTE_PERMISSION contains invalid JSON, skipping", { err })
           }
@@ -597,6 +644,21 @@ const layer = Layer.effect(
         }
         if (Flag.SENTE_DISABLE_PRUNE) {
           result.compaction = { ...result.compaction, prune: false }
+        }
+        const mode = UsageMode.resolve({ env: Flag.SENTE_MODE, config: result.compaction?.mode })
+        if (mode.invalid !== undefined)
+          yield* Effect.logWarning("ignoring SENTE_MODE: expected saver, standard, max, 節約, 標準 or たっぷり", {
+            value: mode.invalid,
+          })
+        if (mode.source === "env") result.compaction = { ...result.compaction, mode: mode.mode }
+        const maxContext = Flag.SENTE_MAX_CONTEXT
+        if (maxContext !== undefined && maxContext.trim() !== "") {
+          const tokens = parseContextSize(maxContext)
+          if (tokens === undefined)
+            yield* Effect.logWarning("ignoring SENTE_MAX_CONTEXT: expected e.g. 256000, 256k, 1m, 25.6万 or 0", {
+              value: maxContext,
+            })
+          else result.compaction = { ...result.compaction, max_context: tokens }
         }
 
         return {

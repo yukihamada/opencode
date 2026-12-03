@@ -64,6 +64,14 @@ export const Flag = {
   get SENTE_CONFIG_DIR() {
     return process.env["SENTE_CONFIG_DIR"]
   },
+  // Auto-compaction ceiling in tokens ("256000", "256k", "1m", "25.6万", "0" = off). Beats compaction.max_context.
+  get SENTE_MAX_CONTEXT() {
+    return process.env["SENTE_MAX_CONTEXT"]
+  },
+  // Usage mode: saver|standard|max or 節約|標準|たっぷり. Beats compaction.mode.
+  get SENTE_MODE() {
+    return process.env["SENTE_MODE"]
+  },
   get SENTE_PURE() {
     return truthy("SENTE_PURE")
   },

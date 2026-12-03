@@ -14,6 +14,8 @@ import PROMPT_COMPACTION from "./prompt/compaction.txt"
 import PROMPT_EXPLORE from "./prompt/explore.txt"
 import PROMPT_SUMMARY from "./prompt/summary.txt"
 import PROMPT_TITLE from "./prompt/title.txt"
+import PROMPT_GOAL from "./prompt/goal.txt"
+import PROMPT_DELIVERY from "./prompt/delivery.txt"
 import { Permission } from "@/permission"
 import { mergeDeep, pipe, sortBy, values } from "remeda"
 import { Global } from "@sente-ai/core/global"
@@ -179,6 +181,36 @@ const layer = Layer.effect(
             mode: "primary",
             native: true,
           },
+          delivery: {
+            name: "delivery",
+            description:
+              "納品番 / Delivery Guard — 依頼とAI成果物を照合し、修正と納品メッセージの下書きを支援。責任者の最終確認が必要。 / Reviews AI work against the request and drafts a handoff for human approval; does not send or offer financial compensation.",
+            prompt: PROMPT_DELIVERY,
+            options: {},
+            permission: Permission.merge(
+              defaults,
+              user,
+              Permission.fromConfig({
+                "*": "deny",
+                glob: "allow",
+                grep: "allow",
+                list: "allow",
+                question: "allow",
+                todowrite: "allow",
+                edit: "ask",
+                bash: "ask",
+                external_directory: readonlyExternalDirectory,
+                read: {
+                  "*": "allow",
+                  "*.env": "ask",
+                  "*.env.*": "ask",
+                  "*.env.example": "allow",
+                },
+              }),
+            ),
+            mode: "primary",
+            native: true,
+          },
           general: {
             name: "general",
             description: `General-purpose agent for researching complex questions and executing multi-step tasks. Use this agent to execute multiple units of work in parallel.`,
@@ -246,6 +278,23 @@ const layer = Layer.effect(
               user,
             ),
             prompt: PROMPT_TITLE,
+          },
+          // Reviews whether a /goal condition is met after each turn (session/goal.ts).
+          goal: {
+            name: "goal",
+            mode: "primary",
+            options: {},
+            native: true,
+            hidden: true,
+            temperature: 0,
+            permission: Permission.merge(
+              defaults,
+              Permission.fromConfig({
+                "*": "deny",
+              }),
+              user,
+            ),
+            prompt: PROMPT_GOAL,
           },
           summary: {
             name: "summary",

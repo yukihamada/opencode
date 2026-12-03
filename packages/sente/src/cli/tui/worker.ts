@@ -60,6 +60,12 @@ export const rpc = {
     await InstanceRuntime.load({ directory: input.directory })
     await upgrade().catch(() => {})
   },
+  /** Startup check for a sibling session database with far more sessions. Never rejects. */
+  async databaseNotice() {
+    const { Database } = await import("@sente-ai/core/database/database")
+    const { DatabaseSibling } = await import("@sente-ai/core/database/sibling")
+    return AppRuntime.runPromise(DatabaseSibling.startupNotice(Database.path()))
+  },
   async reload() {
     await AppRuntime.runPromise(
       Effect.gen(function* () {
@@ -68,6 +74,22 @@ export const rpc = {
         yield* disposeAllInstancesAndEmitGlobalDisposed({ swallowErrors: true })
       }),
     )
+  },
+  /**
+   * `/login` in the TUI: the engine runs in this worker with a copy of the
+   * launcher's environment, so a key pasted in the UI has to be pushed here
+   * before `{env:TEAI_API_KEY}` in the provider config can resolve to it.
+   * Applies the variables, drops the cached config and disposes instances so
+   * the next request is built with the new key.
+   */
+  async credentials(input: { env: Record<string, string> }) {
+    for (const [name, value] of Object.entries(input.env)) {
+      if (!/^[A-Z][A-Z0-9_]*$/.test(name)) continue
+      process.env[name] = value
+    }
+    // /login is an explicit choice of the saved key: later rotations may follow it.
+    if (input.env.TEAI_API_KEY) process.env.SENTE_TEAI_KEY_SOURCE = "saved"
+    await rpc.reload()
   },
   async shutdown() {
     await InstanceRuntime.disposeAllInstances()

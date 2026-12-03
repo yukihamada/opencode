@@ -31,8 +31,37 @@ import { ModelV2 } from "@sente-ai/core/model"
 import { ModelStatus } from "./model-status"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderError } from "./error"
+import { ProviderKeyReload } from "./key-reload"
 
 const OPENAI_HEADER_TIMEOUT_DEFAULT = 300_000
+
+/// teai.io が返すルーティング情報を拾って state に退避する。
+///
+/// `teai/auto` は「どの実モデルが答えたか」を応答本文の model 欄でしか返さず、
+/// ストリーミングでは本文が流れ切るまで分からない。teai 側は解決先を
+/// `x-teai-auto-model`(実モデル名)・`x-teai-auto-reason`(理由コード)・
+/// `x-teai-credits-remaining`(課金後残高)ヘッダで返すので、ここで受け取って
+/// `last-route.json` に書く。Sente のプラグイン(ターン終了時)がこれを読み、
+/// 「🔀 auto → moonshotai/kimi-k3 · 残高 12,345cr」を1行で出す。
+///
+/// 失敗しても本処理(チャット)は絶対に止めない — 表示のための情報なので
+/// 例外は握りつぶす。BYOK/非teaiプロバイダではヘッダが無いので何もしない。
+function captureTeaiRoute(res: Response) {
+  try {
+    const autoModel = res.headers.get("x-teai-auto-model")
+    const autoReason = res.headers.get("x-teai-auto-reason")
+    const credits = res.headers.get("x-teai-credits-remaining")
+    if (!autoModel && !autoReason && !credits) return
+    const file = path.join(Global.Path.state, "last-route.json")
+    const payload = JSON.stringify({
+      at: Date.now(),
+      auto_model: autoModel ?? null,
+      auto_reason: autoReason ?? null,
+      credits_remaining: credits ?? null,
+    })
+    void import("fs/promises").then((fs) => fs.writeFile(file, payload).catch(() => {}))
+  } catch {}
+}
 
 function wrapSSE(res: Response, ms: number, ctl: AbortController) {
   if (typeof ms !== "number" || ms <= 0) return res
@@ -88,6 +117,43 @@ function timeoutController(ms: number) {
   return {
     signal: ctl.signal,
     clear: () => clearTimeout(id),
+  }
+}
+
+// Applies the `headerTimeout`, `chunkTimeout` (SSE idle) and `timeout` provider options at the
+// fetch layer, on top of `options.fetch` when a custom fetch is configured.
+function timeoutFetch(options: Record<string, any>) {
+  const customFetch = options["fetch"]
+  const chunkTimeout = options["chunkTimeout"] ?? 300_000
+  const headerTimeout = options["headerTimeout"] ?? 300_000
+  const timeout = options["timeout"]
+
+  return async (input: any, init?: BunFetchRequestInit) => {
+    const fetchFn = customFetch ?? fetch
+    const opts = init ?? {}
+    const chunkAbortCtl = typeof chunkTimeout === "number" && chunkTimeout > 0 ? new AbortController() : undefined
+    const headerTimeoutMs = headerTimeout === false ? undefined : headerTimeout
+    const headerTimeoutCtl = typeof headerTimeoutMs === "number" ? timeoutController(headerTimeoutMs) : undefined
+    const signals: AbortSignal[] = []
+
+    if (opts.signal) signals.push(opts.signal)
+    if (chunkAbortCtl) signals.push(chunkAbortCtl.signal)
+    if (headerTimeoutCtl) signals.push(headerTimeoutCtl.signal)
+    if (timeout !== undefined && timeout !== null && timeout !== false) signals.push(AbortSignal.timeout(timeout))
+
+    const combined = signals.length === 0 ? null : signals.length === 1 ? signals[0] : AbortSignal.any(signals)
+    if (combined) opts.signal = combined
+
+    const res = await fetchFn(input, {
+      ...opts,
+      // @ts-ignore see here: https://github.com/oven-sh/bun/issues/16682
+      timeout: false,
+    }).finally(() => headerTimeoutCtl?.clear())
+
+    captureTeaiRoute(res)
+
+    if (!chunkAbortCtl) return res
+    return wrapSSE(res, chunkTimeout, chunkAbortCtl)
   }
 }
 
@@ -810,7 +876,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
         )
       }
 
-      const { createAiGateway } = yield* Effect.promise(() => import("ai-gateway-provider"))
+      const { createAiGateway, parseAiGatewayOptions } = yield* Effect.promise(() => import("ai-gateway-provider"))
       const { createUnified } = yield* Effect.promise(() => import("ai-gateway-provider/providers/unified"))
       const { createOpenAI } = yield* Effect.promise(() => import("ai-gateway-provider/providers/openai"))
       const { createAnthropic } = yield* Effect.promise(() => import("ai-gateway-provider/providers/anthropic"))
@@ -835,15 +901,30 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
         },
       }
 
-      const aigateway = createAiGateway({
-        accountId,
-        gateway,
-        apiKey: apiToken,
-        ...(Object.values(opts).some((v) => v !== undefined) ? { options: opts } : {}),
-      })
       return {
         autoload: true,
-        async getModel(_sdk: any, modelID: string, _options?: Record<string, any>) {
+        async getModel(_sdk: any, modelID: string, options?: Record<string, any>) {
+          // This loader builds its own clients instead of using the SDK from resolveSDK, so the
+          // timeout options have to be applied to the requests it makes explicitly.
+          const gatewayFetch = timeoutFetch(options ?? {})
+          // ai-gateway-provider's REST path always calls the global fetch. Its binding path hands
+          // the request to `run`, so send the same request the REST path would (options as
+          // request-level cf-aig-* headers) through the timeout-aware fetch instead.
+          const aigateway = createAiGateway({
+            binding: {
+              run(body, init) {
+                const headers = parseAiGatewayOptions(opts)
+                headers.set("Content-Type", "application/json")
+                headers.set("cf-aig-authorization", `Bearer ${apiToken}`)
+                return gatewayFetch(`https://gateway.ai.cloudflare.com/v1/${accountId}/${gateway}`, {
+                  body: JSON.stringify(body),
+                  headers,
+                  method: "POST",
+                  signal: init?.signal,
+                })
+              },
+            },
+          })
           // Model IDs use Unified API format: provider/model (e.g., "anthropic/claude-sonnet-4-5").
           // OpenAI and Anthropic ride their native passthrough routes so agents get the Responses
           // and Messages APIs; new OpenAI models reject tools+reasoning_effort on chat completions.
@@ -877,6 +958,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
             baseURL: `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1`,
             apiKey: apiToken,
             headers: { "cf-aig-gateway-id": gateway },
+            fetch: gatewayFetch as typeof fetch,
           })(modelID)
         },
         options: {},
@@ -1401,9 +1483,6 @@ const layer = Layer.effect(
       Effect.gen(function* () {
         const bridge = yield* EffectBridge.make()
         const cfg = yield* config.get()
-        const modelsDev = yield* modelsDevSvc.get()
-        const catalog = mapValues(modelsDev, fromModelsDevProvider)
-        const database = mapValues(catalog, toPublicInfo)
 
         const providers: Record<ProviderV2.ID, Info> = {} as Record<ProviderV2.ID, Info>
         const languages = new Map<string, LanguageModelV3>()
@@ -1439,6 +1518,12 @@ const layer = Layer.effect(
 
         // load plugins first so config() hook runs before reading cfg.provider
         const plugins = yield* plugin.list()
+        // After plugins: their config() hook may change enabled_providers. With a list, only those
+        // catalog entries can survive the filter below, so read just them (small per-list cache)
+        // instead of parsing and keeping the whole catalog.
+        const modelsDev = cfg.enabled_providers
+          ? yield* modelsDevSvc.subset(cfg.enabled_providers)
+          : yield* modelsDevSvc.get()
 
         // now read config providers - includes any modifications from plugin config() hook
         const configProviders = Object.entries(cfg.provider ?? {})
@@ -1450,6 +1535,19 @@ const layer = Layer.effect(
           if (disabled.has(providerID)) return false
           return true
         }
+
+        // Build the catalog only for providers this config can actually use. models.dev lists
+        // every provider and several thousand models; converting all of them on each start cost
+        // about 120MB and 0.2s even when `enabled_providers` names a single provider, and the
+        // entries for the others were thrown away further down anyway.
+        const usable =
+          enabled || disabled.size > 0
+            ? Object.fromEntries(
+                Object.entries(modelsDev).filter(([providerID]) => isProviderAllowed(ProviderV2.ID.make(providerID))),
+              )
+            : modelsDev
+        const catalog = mapValues(usable, fromModelsDevProvider)
+        const database = mapValues(catalog, toPublicInfo)
 
         for (const hook of plugins) {
           const p = hook.provider
@@ -1795,38 +1893,14 @@ const layer = Layer.effect(
         const existing = s.sdk.get(key)
         if (existing) return existing
 
-        const customFetch = options["fetch"]
-        const chunkTimeout = options["chunkTimeout"] ?? 300_000
-        const headerTimeout = options["headerTimeout"] ?? 300_000
+        // teai: 認証・上限系の失敗時に保存済みキーを読み直し、変わっていれば1回だけ再送する。
+        // タイムアウトの内側に置く(再送も同じ制限時間に含める)。
+        if (model.providerID.startsWith("teai")) {
+          options["fetch"] = ProviderKeyReload.wrap(options["fetch"] ?? fetch)
+        }
+        options["fetch"] = timeoutFetch(options)
         delete options["chunkTimeout"]
         delete options["headerTimeout"]
-
-        options["fetch"] = async (input: any, init?: BunFetchRequestInit) => {
-          const fetchFn = customFetch ?? fetch
-          const opts = init ?? {}
-          const chunkAbortCtl = typeof chunkTimeout === "number" && chunkTimeout > 0 ? new AbortController() : undefined
-          const headerTimeoutMs = headerTimeout === false ? undefined : headerTimeout
-          const headerTimeoutCtl = typeof headerTimeoutMs === "number" ? timeoutController(headerTimeoutMs) : undefined
-          const signals: AbortSignal[] = []
-
-          if (opts.signal) signals.push(opts.signal)
-          if (chunkAbortCtl) signals.push(chunkAbortCtl.signal)
-          if (headerTimeoutCtl) signals.push(headerTimeoutCtl.signal)
-          if (options["timeout"] !== undefined && options["timeout"] !== null && options["timeout"] !== false)
-            signals.push(AbortSignal.timeout(options["timeout"]))
-
-          const combined = signals.length === 0 ? null : signals.length === 1 ? signals[0] : AbortSignal.any(signals)
-          if (combined) opts.signal = combined
-
-          const res = await fetchFn(input, {
-            ...opts,
-            // @ts-ignore see here: https://github.com/oven-sh/bun/issues/16682
-            timeout: false,
-          }).finally(() => headerTimeoutCtl?.clear())
-
-          if (!chunkAbortCtl) return res
-          return wrapSSE(res, chunkTimeout, chunkAbortCtl)
-        }
 
         const bundledLoader = BUNDLED_PROVIDERS[model.api.npm]
         if (bundledLoader) {

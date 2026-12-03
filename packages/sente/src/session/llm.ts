@@ -29,6 +29,8 @@ import * as OtelTracer from "@effect/opentelemetry/Tracer"
 import { LLMAISDK } from "./llm/ai-sdk"
 import { LLMNativeRuntime } from "./llm/native-runtime"
 import { LLMRequestPrep } from "./llm/request"
+import { SessionEscalation } from "./escalation"
+import { Session } from "./session"
 
 export const OUTPUT_TOKEN_MAX = ProviderTransform.OUTPUT_TOKEN_MAX
 
@@ -70,6 +72,7 @@ const live: Layer.Layer<
   | EventV2Bridge.Service
   | LLMClientService
   | RuntimeFlags.Service
+  | Session.Service
 > = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -81,6 +84,7 @@ const live: Layer.Layer<
     const events = yield* EventV2Bridge.Service
     const llmClient = yield* LLMClient.Service
     const flags = yield* RuntimeFlags.Service
+    const session = yield* Session.Service
 
     const run = Effect.fn("LLM.run")(function* (input: StreamRequest) {
       yield* Effect.logInfo("stream", {
@@ -112,6 +116,56 @@ const live: Layer.Layer<
         isWorkflow,
         dataPolicy: cfg.dataPolicy,
       })
+
+      // Cost guard: reserve the prepared output ceiling and, when the
+      // session's recorded cost plus this call's conservative ceiling crosses
+      // the approval line, require a one-call approval before streaming.
+      // The line is $1 by default and can be changed per session via
+      // metadata.cost_limit_usd (or SENTE_COST_LIMIT_USD globally).
+      // Internal helper agents (title/summary/compaction) are not the user's
+      // request, so they never prompt; with a $1 default they would otherwise
+      // stop every turn.
+      const sessionInfo = yield* session.get(SessionID.make(input.sessionID)).pipe(Effect.option)
+      if (Option.isSome(sessionInfo) && !SessionEscalation.isAuxiliaryAgent(input.agent.name)) {
+        const root = sessionInfo.value.parentID
+          ? yield* session.get(sessionInfo.value.parentID).pipe(Effect.option)
+          : sessionInfo
+        const base = Option.isSome(root) ? root.value : sessionInfo.value
+        // A limit set on the current session wins; otherwise inherit the root
+        // conversation's limit. This lets /cost work from a child session too.
+        const own = sessionInfo.value.metadata?.[SessionEscalation.COST_LIMIT_METADATA_KEY]
+        const limit =
+          own === undefined
+            ? SessionEscalation.sessionCostLimit(base.metadata)
+            : SessionEscalation.sessionCostLimit(sessionInfo.value.metadata)
+        if (Number.isFinite(limit)) {
+          // Count only the user's own calls against the request budget; the
+          // title/summary/compaction helpers are overhead, not the request.
+          const history = yield* session.messages({ sessionID: base.id }).pipe(Effect.option)
+          const spent = Option.isSome(history) ? SessionEscalation.userFacingCost(history.value) : (base.cost ?? 0)
+          // Estimate this one call from the request we are about to send, so a
+          // small prompt to a cheap model is not blocked by the context window.
+          const estimate = SessionEscalation.requestEstimate(
+            input.model,
+            prepared.params.maxOutputTokens ?? input.model.limit.output,
+            SessionEscalation.requestTokens(prepared),
+          )
+          if (SessionEscalation.needsCostApproval(limit, spent, estimate)) {
+            yield* perm.ask({
+              sessionID: SessionID.make(input.sessionID),
+              permission: SessionEscalation.COST_PERMISSION,
+              patterns: [`${input.model.providerID}/${input.model.id}`],
+              metadata: { note: SessionEscalation.budgetNote(estimate, SessionEscalation.language(), spent, limit) },
+              always: [],
+              // Only explicit request_cost rules decide this gate. The default
+              // "*": "allow" agent rule must not silently bypass it.
+              ruleset: Permission.merge(input.agent.permission ?? [], input.permission ?? []).filter(
+                (rule) => rule.permission === SessionEscalation.COST_PERMISSION,
+              ),
+            })
+          }
+        }
+      }
 
       // Wire up toolExecutor for DWS workflow models so that tool calls
       // from the workflow service are executed via opencode's tool system
@@ -399,6 +453,7 @@ export const node = LayerNode.make({
     EventV2Bridge.node,
     llmClient,
     RuntimeFlags.node,
+    Session.node,
   ],
 })
 

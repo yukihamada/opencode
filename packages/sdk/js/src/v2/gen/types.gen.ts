@@ -2030,6 +2030,8 @@ export type Config = {
     tail_turns?: number
     preserve_recent_tokens?: number
     reserved?: number
+    mode?: "saver" | "standard" | "max"
+    max_context?: number
   }
   experimental?: {
     disable_paste_summary?: boolean
@@ -10210,6 +10212,7 @@ export type SessionCommandData = {
     arguments: string
     command: string
     variant?: string
+    noReply?: boolean
     parts?: Array<{
       id?: string
       type: "file"

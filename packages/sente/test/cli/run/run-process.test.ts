@@ -7,6 +7,9 @@ import { describe, expect } from "bun:test"
 import { Effect } from "effect"
 import { reply } from "../../lib/llm-server"
 import { cliIt } from "../../lib/cli-process"
+import { testProviderConfig } from "../../lib/test-provider"
+import { AUTO_REJECT_LIMIT } from "../../../src/cli/cmd/run"
+import { ExitCode } from "../../../src/cli/exit-code"
 
 describe("sente run (non-interactive subprocess)", () => {
   // Happy path: prompt completes, output reaches stdout, process exits 0.
@@ -67,7 +70,8 @@ describe("sente run (non-interactive subprocess)", () => {
   // makes the SDK call surface an error promptly so the process exits nonzero.
   // We assert nonzero exit AND wall-clock under the harness timeout — a hang
   // would expire the timeout and produce a different (signal-killed) failure.
-  cliIt.concurrent(
+  // Keep competing CLI startups out of this wall-clock assertion on busy CI runners.
+  cliIt.live(
     "exits nonzero promptly when the model is unknown (regression for #27371)",
     ({ sente }) =>
       Effect.gen(function* () {
@@ -157,6 +161,7 @@ describe("sente run (non-interactive subprocess)", () => {
           type: "error",
           timestamp: expect.any(Number),
           sessionID: expect.any(String),
+          exitCode: expect.any(Number),
           error: expect.any(Object),
         })
         expect(result.stdout.split("\n").filter(Boolean)).toHaveLength(1)
@@ -252,12 +257,16 @@ describe("sente run (non-interactive subprocess)", () => {
     "rejects requested permissions by default and allows them with the dangerous flag",
     ({ home, llm, sente }) =>
       Effect.gen(function* () {
+        // Nobody can answer the prompt, so the action is refused — but the model
+        // is told why and gets to finish, the same as with an explicit deny.
+        yield* Effect.promise(() => Bun.write(`${home}/denied-file`, "keep"))
         yield* llm.tool("bash", { command: "rm -f denied-file", description: "Remove a test file" })
         yield* llm.text("continued after rejection")
         const denied = yield* sente.run("request permission", { permission: { bash: "ask" } })
         sente.expectExit(denied, 0)
         expect(denied.stderr).toContain("permission requested: bash")
-        expect(denied.stdout).toBe("")
+        expect(denied.stdout).toBe("continued after rejection\n")
+        expect(yield* Effect.promise(() => Bun.file(`${home}/denied-file`).exists())).toBe(true)
 
         yield* llm.reset
         yield* llm.tool("bash", { command: "rm -f allowed-file", description: "Remove a test file" })
@@ -280,6 +289,108 @@ describe("sente run (non-interactive subprocess)", () => {
         sente.expectExit(explicitlyDenied, 0)
         expect(explicitlyDenied.stdout).toContain("continued after explicit denial")
         expect(yield* Effect.promise(() => Bun.file(`${home}/explicitly-denied`).exists())).toBe(false)
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "stops with the permission exit code when the model keeps asking for refused actions",
+    ({ home, llm, sente }) =>
+      Effect.gen(function* () {
+        for (let i = 0; i <= AUTO_REJECT_LIMIT; i++) {
+          yield* llm.tool("bash", { command: `touch refused-${i}`, description: "Create a marker" })
+        }
+        yield* llm.text("never reached")
+        const result = yield* sente.run("keep asking", { permission: { bash: "ask" }, env: { SENTE_SHELL_SANDBOX: "0" } })
+        sente.expectExit(result, ExitCode.PermissionDenied)
+        expect(result.stdout).not.toContain("never reached")
+        expect(result.stderr).toContain(`stopped after ${AUTO_REJECT_LIMIT + 1} actions`)
+        expect(yield* Effect.promise(() => Bun.file(`${home}/refused-0`).exists())).toBe(false)
+      }),
+    60_000,
+  )
+
+  // This failure is one the request-level retry does not pick up (status and wording are both
+  // outside its lists), so the turn stops at once — exactly the state automatic resume starts
+  // from, without first sitting through a minute of built-in backoff.
+  cliIt.concurrent(
+    "resumes by itself after a transient failure stops the turn, and reports success",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        yield* llm.error(418, { error: { message: "socket closed by peer" } })
+        yield* llm.error(418, { error: { message: "socket closed by peer" } })
+        yield* llm.text("recovered after resume")
+        const result = yield* sente.run("survive an outage", { env: { SENTE_AUTO_RESUME_BASE_MS: "50" } })
+        sente.expectExit(result, 0)
+        expect(result.stdout).toBe("recovered after resume\n")
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "does not resume when it is switched off, or when the failure cannot be fixed by waiting",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        yield* llm.error(418, { error: { message: "socket closed by peer" } })
+        yield* llm.text("must not be reached")
+        const off = yield* sente.run("no resume", { env: { SENTE_AUTO_RESUME_BASE_MS: "0" } })
+        expect(off.exitCode).not.toBe(0)
+        expect(off.stdout).not.toContain("must not be reached")
+
+        yield* llm.reset
+        yield* llm.error(401, { error: { message: "invalid api key" } })
+        yield* llm.text("must not be reached")
+        const auth = yield* sente.run("bad key", { env: { SENTE_AUTO_RESUME_BASE_MS: "50" } })
+        expect(auth.exitCode).not.toBe(0)
+        expect(auth.stdout).not.toContain("must not be reached")
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "gives up after five resumes and exits with the error",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        for (let i = 0; i < 8; i++) yield* llm.error(418, { error: { message: "socket closed by peer" } })
+        yield* llm.text("must not be reached")
+        const result = yield* sente.run("outage that never ends", { env: { SENTE_AUTO_RESUME_BASE_MS: "20" } })
+        expect(result.exitCode).not.toBe(0)
+        expect(result.stdout).not.toContain("must not be reached")
+        // 1 original + 5 resumes, then it stops: two queued failures are left untouched.
+        expect(yield* llm.pending).toBe(3)
+      }),
+    60_000,
+  )
+
+  // The environment prompt only asks the location services for references when the config
+  // declares some (asking unconditionally booted that whole service graph on every prompt).
+  // Declared references must still reach the model.
+  cliIt.concurrent(
+    "lists declared references in the system prompt, and nothing when none are declared",
+    ({ home, llm, sente }) =>
+      Effect.gen(function* () {
+        const system = (input: Record<string, unknown> | undefined) => JSON.stringify(input ?? {})
+        yield* llm.text("plain")
+        sente.expectExit(yield* sente.run("no references"), 0)
+        expect(system((yield* llm.inputs).at(-1))).not.toContain("available_references")
+
+        yield* llm.reset
+        yield* Effect.promise(() => Bun.write(`${home}/handbook/README.md`, "# handbook"))
+        // The test environment skips project config files, so declare it in the (isolated) global one.
+        yield* Effect.promise(() =>
+          Bun.write(
+            `${home}/.config/sente/sente.json`,
+            JSON.stringify({
+              references: { handbook: { path: `${home}/handbook`, description: "Team handbook for this test" } },
+            }),
+          ),
+        )
+        yield* llm.text("with references")
+        const result = yield* sente.run("has references")
+        sente.expectExit(result, 0)
+        const sent = system((yield* llm.inputs).at(-1))
+        expect(sent).toContain("available_references")
+        expect(sent).toContain("Team handbook for this test")
       }),
     60_000,
   )
@@ -334,5 +445,88 @@ describe("sente run (non-interactive subprocess)", () => {
         expect(result.durationMs).toBeLessThan(30_000)
       }),
     30_000,
+  )
+
+  // --goal keeps working until the reviewer agrees; it needs a small model for the reviewer.
+  const goalConfig = (url: string) => JSON.stringify({ ...testProviderConfig(url), small_model: "test/test-model" })
+  const isReview = (hit: { body: Record<string, unknown> }) => JSON.stringify(hit.body).includes("work_log")
+
+  cliIt.concurrent(
+    "--goal exits 0 and says the goal is met when the reviewer agrees",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        yield* llm.textMatch((hit) => !isReview(hit), "wrote hello.txt and ran cat: hello")
+        yield* llm.textMatch(isReview, "VERDICT: done\nREASON: cat shows hello\nNEXT: -")
+        const result = yield* sente.run("", {
+          extraArgs: ["--goal", "write hello.txt"],
+          env: { SENTE_CONFIG_CONTENT: goalConfig(llm.url) },
+        })
+        sente.expectExit(result, 0)
+        expect(result.stderr).toContain("Goal met: cat shows hello")
+        expect(result.stderr).toContain("of $3.00")
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "--goal exits 8 with the reason when the goal stops unmet, and limits reach the server",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        yield* llm.textMatch((hit) => !isReview(hit), "tried")
+        yield* llm.textMatch(isReview, "VERDICT: continue\nREASON: the file is still empty\nNEXT: write it")
+        yield* llm.textMatch((hit) => !isReview(hit), "tried again")
+        yield* llm.textMatch(isReview, "VERDICT: continue\nREASON: the file is still blank\nNEXT: -")
+        const result = yield* sente.run("", {
+          extraArgs: ["--goal", "write hello.txt", "--goal-max-rounds", "1", "--goal-budget", "2", "--format", "json"],
+          env: { SENTE_CONFIG_CONTENT: goalConfig(llm.url) },
+        })
+        sente.expectExit(result, ExitCode.GoalUnmet)
+        const event = result.stdout
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line))
+          .find((item) => item.type === "goal")
+        expect(event?.goal?.status).toBe("paused")
+        expect(event?.goal?.maxRounds).toBe(1)
+        expect(event?.goal?.budget).toBe(2)
+        expect(event?.goal?.reason).toContain("1 rounds")
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "--goal without a reviewer model exits 8 at once instead of waiting",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        const result = yield* sente.run("", { extraArgs: ["--goal", "write hello.txt"], timeoutMs: 30_000 })
+        sente.expectExit(result, ExitCode.GoalUnmet)
+        expect(result.stderr).toContain("small_model")
+        expect(yield* llm.calls).toBe(0)
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "--goal runs the built-in loop next to a user's own goal command, without its text",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        yield* llm.textMatch((hit) => !isReview(hit), "wrote hello.txt")
+        yield* llm.textMatch(isReview, "VERDICT: done\nREASON: cat shows hello\nNEXT: -")
+        const config = JSON.stringify({
+          ...testProviderConfig(llm.url),
+          small_model: "test/test-model",
+          command: { goal: { template: "House rule: never continue on your own. $ARGUMENTS" } },
+        })
+        const result = yield* sente.run("", {
+          extraArgs: ["--goal", "write hello.txt", "--goal-budget", "2"],
+          env: { SENTE_CONFIG_CONTENT: config },
+        })
+        sente.expectExit(result, 0)
+        expect(result.stderr).toContain("Goal met: cat shows hello")
+        const work = (yield* llm.hits).find((hit) => !isReview(hit))
+        expect(JSON.stringify(work?.body)).not.toContain("House rule")
+        expect(JSON.stringify(work?.body)).not.toContain("--budget")
+      }),
+    60_000,
   )
 })

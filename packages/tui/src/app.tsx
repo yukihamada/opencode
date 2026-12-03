@@ -1,6 +1,8 @@
-import { render, TimeToFirstDraw, useRenderer, useTerminalDimensions } from "@opentui/solid"
+import { render, TimeToFirstDraw, useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { registerOpencodeSpinner } from "./component/register-spinner"
-import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
+import { createOpenTuiKeymapHost } from "@opentui/keymap/opentui"
+import { Keymap } from "@opentui/keymap"
+import { registerDefaultKeys, registerEnabledFields, registerMetadataFields } from "@opentui/keymap/addons"
 import { Deferred, Effect } from "effect"
 import { Global } from "@sente-ai/core/global"
 import { Flag } from "@sente-ai/core/flag/flag"
@@ -9,7 +11,8 @@ import { ClipboardProvider, useClipboard } from "./context/clipboard"
 import { ExitProvider, useExit } from "./context/exit"
 import { EpilogueProvider } from "./context/epilogue"
 import * as Selection from "./util/selection"
-import { createCliRenderer, MouseButton } from "@opentui/core"
+import { Locale } from "./util/locale"
+import { createCliRenderer, MouseButton, RenderableEvents, type CliRenderer } from "@opentui/core"
 import { RouteProvider, useRoute } from "./context/route"
 import {
   Switch,
@@ -27,6 +30,13 @@ import {
 import { TuiPathsProvider, TuiStartupProvider, TuiTerminalEnvironmentProvider, useTuiStartup } from "./context/runtime"
 import { DialogProvider, useDialog } from "./ui/dialog"
 import { DialogProvider as DialogProviderList } from "./component/dialog-provider"
+import { DialogTeaiLogin } from "./component/dialog-teai-login"
+import { DialogTeaiAccount } from "./component/dialog-teai-account"
+import { DialogTaskBudget } from "./component/dialog-task-budget"
+import { DialogCostLimit } from "./component/dialog-cost-limit"
+import { TaskBudget } from "./util/task-budget"
+import { taskText } from "./util/task-budget-text"
+import { accountText } from "./util/teai"
 import { ErrorComponent } from "./component/error-component"
 import { PluginRouteMissing } from "./component/plugin-route-missing"
 import { ProjectProvider, useProject } from "./context/project"
@@ -45,7 +55,12 @@ import { DialogMcp } from "./component/dialog-mcp"
 import { DialogStatus } from "./component/dialog-status"
 import { DialogDebug } from "./component/dialog-debug"
 import { DialogThemeList } from "./component/dialog-theme-list"
+import { DialogLanguage } from "./component/dialog-language"
+import { DialogMode } from "./component/dialog-mode"
+import { useLanguage } from "./context/language"
 import { DialogHelp } from "./ui/dialog-help"
+import { DialogOnboarding } from "./ui/dialog-onboarding"
+import { ONBOARDING_KEY, shouldShowOnboarding } from "./onboarding"
 import { DialogAgent } from "./component/dialog-agent"
 import { DialogSessionList } from "./component/dialog-session-list"
 import { DialogWorkspaceList } from "./component/dialog-workspace-list"
@@ -58,12 +73,12 @@ import { FrecencyProvider } from "./component/prompt/frecency"
 import { PromptStashProvider } from "./component/prompt/stash"
 import { DialogAlert } from "./ui/dialog-alert"
 import { DialogConfirm } from "./ui/dialog-confirm"
-import { ToastProvider, useToast } from "./ui/toast"
+import { ToastProvider, useToast, type ToastContext } from "./ui/toast"
 import { isDefaultTitle } from "./util/session"
 import { KVProvider, useKV } from "./context/kv"
 import * as Model from "./util/model"
 import { ArgsProvider, useArgs, type Args } from "./context/args"
-import open from "open"
+import { openUrl } from "@sente-ai/core/open"
 import { PromptRefProvider, usePromptRef } from "./context/prompt"
 import { TuiConfigProvider, useTuiConfig, type TuiConfig } from "./config"
 import { createTuiApiAdapters } from "./plugin/adapters"
@@ -85,7 +100,10 @@ import { createTuiAttention } from "./attention"
 import * as TuiAudio from "./audio"
 import { win32DisableProcessedInput, win32FlushInputBuffer } from "./terminal-win32"
 import { destroyRenderer } from "./util/renderer"
+import { Hibernate } from "./util/hibernate"
 import { cliErrorMessage, errorFormat } from "./util/error"
+import { setVoiceMuted, stopSpeaking, voiceLabel, voiceState } from "./util/voice"
+import { DialogVoiceStyle } from "./component/dialog-voice-style"
 
 registerOpencodeSpinner()
 
@@ -105,6 +123,7 @@ const appGlobalBindingCommands = [
 
 const appBindingCommands = [
   "command.palette.show",
+  "koe.toggle",
   "model.list",
   "model.cycle_recent",
   "model.cycle_recent_reverse",
@@ -144,6 +163,10 @@ export type TuiInput = {
   args: Args
   config: TuiConfig.Resolved
   onSnapshot?: () => Promise<string[]>
+  /** Push environment variables into the engine and reload it (used by /login). */
+  onEnv?: (env: Record<string, string>) => Promise<void>
+  /** One-time startup warning (e.g. another session database holds far more sessions). */
+  notice?: Promise<string | undefined>
   directory?: string
   fetch?: typeof fetch
   headers?: RequestInit["headers"]
@@ -183,6 +206,29 @@ function isVersionGreater(left: string, right: string) {
   return a.prerelease.localeCompare(b.prerelease, undefined, { numeric: true }) > 0
 }
 
+// F1 / `/voice` で声を on/off する。`~/.config/teai/mute` を `te voice on/off` と
+// 同じ場所で触るので、CLI・Sente.app・声での指示と状態が食い違わない。
+// 環境変数(AGENT_KOE=0 / NO_KOE)で無効化されている時は、ファイルを消しても
+// 鳴らないため「環境変数で OFF」と明示する。
+function toggleVoice(toast: ToastContext) {
+  const next = !voiceState().muted
+  setVoiceMuted(next)
+  if (next) stopSpeaking()
+  const state = voiceState()
+  toast.show({
+    message: next ? `🔇 声を OFF にしました(F1 で元に戻せます)` : `🔊 声を ON にしました(F1 で消せます)`,
+    variant: "info",
+    duration: 4000,
+  })
+  if (state.envOff) {
+    toast.show({
+      message: `⚠ この端末は環境変数(AGENT_KOE=0 または NO_KOE)で声が無効です。unset しないと鳴りません`,
+      variant: "warning",
+      duration: 6000,
+    })
+  }
+}
+
 export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   const global = yield* Global.Service
   const exit = { epilogue: undefined as string | undefined, reason: undefined as unknown }
@@ -216,7 +262,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
           }),
       )
       win32DisableProcessedInput()
-      const keymap = createDefaultOpenTuiKeymap(renderer)
+      const keymap = createSenteKeymap(renderer)
       yield* Effect.acquireRelease(
         Effect.sync(() => registerOpencodeKeymap(keymap, renderer, input.config)),
         (unregister) => Effect.sync(unregister),
@@ -321,6 +367,8 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                                                   <LocationProvider>
                                                                     <App
                                                                       onSnapshot={input.onSnapshot}
+                                                                      onEnv={input.onEnv}
+                                                                      notice={input.notice}
                                                                       pluginHost={input.pluginHost}
                                                                     />
                                                                   </LocationProvider>
@@ -360,13 +408,20 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   )
   yield* Effect.sync(() => {
     win32FlushInputBuffer()
-    if (result.reason !== undefined)
+    if (result.reason !== undefined) {
       process.stderr.write((cliErrorMessage(result.reason) ?? errorFormat(result.reason)) + "\n")
+      process.exitCode = 1
+    }
     if (result.epilogue) process.stdout.write(result.epilogue + "\n")
   })
 })
 
-function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPluginHost }) {
+function App(props: {
+  onSnapshot?: () => Promise<string[]>
+  onEnv?: (env: Record<string, string>) => Promise<void>
+  notice?: Promise<string | undefined>
+  pluginHost: TuiPluginHost
+}) {
   const startup = useTuiStartup()
   const tuiConfig = useTuiConfig()
   const route = useRoute()
@@ -375,6 +430,7 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
   const dialog = useDialog()
   const local = useLocal()
   const kv = useKV()
+  const language = useLanguage()
   const keymap = useOpencodeKeymap()
   const event = useEvent()
   const sdk = useSDK()
@@ -388,6 +444,62 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
   const pluginRuntime = usePluginRuntime()
   const attention = createTuiAttention({ renderer, config: tuiConfig, kv })
   const clipboard = useClipboard()
+  const taskBudget = TaskBudget.create()
+  const taskSession = () => route.data.type === "session" ? route.data.sessionID : ""
+  createEffect(() => { taskBudget.authorized(taskSession()) })
+  const taskTimer = setInterval(() => {
+    void taskBudget.tick(taskSession(), (task, error) => {
+      const text = taskText(language.current())
+      toast.show({ variant: error ? "error" : "info", duration: 8000,
+        message: `${task.card.goal}: ${error ? text.failed : text.notified}` })
+    }).catch(() => {
+      taskBudget.clear()
+      toast.show({ variant: "error", message: taskText(language.current()).failed })
+    })
+  }, 5000)
+  onCleanup(() => { clearInterval(taskTimer); taskBudget.clear() })
+  useKeyboard((event) => {
+    // Leave existing dialog/input Escape handling intact; stopping output never mutes.
+    if (event.name === "escape") stopSpeaking()
+  })
+
+  const hibernate = Hibernate.settings(process.env)
+  if (hibernate) {
+    let last = Date.now()
+    useKeyboard(() => {
+      last = Date.now()
+    })
+    const timer = setInterval(
+      () => {
+        const busy = Object.values(sync.data.session_status).some((status) => status.type !== "idle")
+        // Work that just finished counts as activity, so the wait starts from when the session went quiet.
+        if (busy) last = Date.now()
+        const sessionID = route.data.type === "session" ? route.data.sessionID : undefined
+        if (
+          !Hibernate.ready({
+            now: Date.now(),
+            last,
+            after: hibernate.after,
+            sessionID,
+            busy,
+            pending: [...Object.values(sync.data.permission), ...Object.values(sync.data.question)].some(
+              (requests) => requests.length > 0,
+            ),
+            draft: promptRef.current?.current.input ?? "",
+            dialog: dialog.stack.length > 0,
+          })
+        )
+          return
+        clearInterval(timer)
+        void Bun.write(hibernate.file, sessionID ?? "").then(() => {
+          process.exitCode = hibernate.code
+          void exit()
+        })
+      },
+      Math.min(60_000, hibernate.after),
+    )
+    onCleanup(() => clearInterval(timer))
+  }
 
   const api = createTuiApi(
     createTuiApiAdapters({
@@ -469,7 +581,7 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         return
       }
 
-      const title = session.title.length > 40 ? session.title.slice(0, 37) + "…" : session.title
+      const title = session.title.length > 40 ? Locale.truncateWords(session.title, 40) : session.title
       renderer.setTerminalTitle(`OC | ${title}`)
       return
     }
@@ -480,6 +592,12 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
   })
 
   const args = useArgs()
+  onMount(() => {
+    // The promise never rejects: the worker logs failures and resolves undefined.
+    void props.notice?.then((message) => {
+      if (message) toast.show({ variant: "warning", message, duration: 30000 })
+    })
+  })
   onMount(() => {
     batch(() => {
       if (args.agent) local.agent.set(args.agent)
@@ -500,6 +618,16 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         })
       }
     })
+  })
+
+  // 🌱 初回起動のチュートリアル: プラグイン読み込み完了 + KV 読み込み完了を待ってから
+  // 出す(KV は非同期なので ready を見ないと「初回なのに出ない/毎回出る」が起きる)。
+  // 一度見たら KV に印を残し、二度と出さない。
+  let onboarded = false
+  createEffect(() => {
+    if (onboarded || !ready() || !shouldShowOnboarding(kv)) return
+    onboarded = true
+    dialog.replace(() => <DialogOnboarding />)
   })
 
   let continued = false
@@ -631,6 +759,23 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         },
       })),
       {
+        name: "koe.toggle",
+        title: "Toggle voice (KOE)",
+        slashName: "voice",
+        slashAliases: ["koe", "mute"],
+        category: "System",
+        run: () => {
+          void toggleVoice(toast)
+        },
+      },
+      {
+        name: "koe.style",
+        title: "Speaking style / 話し方",
+        slashName: "voice-style",
+        category: "System",
+        run: () => dialog.replace(() => <DialogVoiceStyle />),
+      },
+      {
         name: "model.list",
         title: "Switch model",
         suggested: true,
@@ -749,6 +894,38 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         },
         category: "Provider",
       },
+      {
+        name: "sente.login",
+        title: "Log in to teai.io (API key)",
+        slashName: "login",
+        slashAliases: ["signin", "apikey"],
+        run: () => {
+          dialog.replace(() => <DialogTeaiLogin onEnv={props.onEnv} />)
+        },
+        category: "Provider",
+      },
+      {
+        name: "sente.account",
+        title: accountText().title,
+        slashName: "account",
+        run: () => dialog.replace(() => <DialogTeaiAccount remote={!props.onEnv} />),
+        category: "Provider",
+      },
+      {
+        name: "sente.tasks",
+        title: taskText(language.current()).title,
+        slashName: "tasks",
+        run: () => dialog.replace(() => <DialogTaskBudget client={taskBudget} session={taskSession()} />),
+        category: "Session",
+      },
+      {
+        name: "sente.cost-limit",
+        title: language.current().startsWith("ja") ? "依頼ごとの費用上限" : "Task cost limit",
+        slashName: "cost",
+        slashAliases: ["budget", "cost-limit"],
+        run: () => dialog.replace(() => <DialogCostLimit session={taskSession()} />),
+        category: "Session",
+      },
       ...(sync.data.console_state.switchableOrgCount > 1
         ? [
             {
@@ -792,6 +969,21 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         category: "System",
       },
       {
+        name: "language.select",
+        title: language.text("言語設定", "Language settings"),
+        slashName: "language",
+        slashAliases: ["lang"],
+        category: language.text("設定", "Settings"),
+        run: () => dialog.replace(() => <DialogLanguage />),
+      },
+      {
+        name: "usage.mode",
+        title: language.text("モード(節約 / 標準 / たっぷり)", "Mode (Saver / Standard / Max)"),
+        slashName: "mode",
+        category: language.text("設定", "Settings"),
+        run: () => dialog.replace(() => <DialogMode />),
+      },
+      {
         name: "theme.switch_mode",
         title: mode() === "dark" ? "Switch to light mode" : "Switch to dark mode",
         run: () => {
@@ -823,7 +1015,7 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         name: "docs.open",
         title: "Open docs",
         run: () => {
-          open("https://opencode.ai/docs").catch(() => {})
+          openUrl("https://opencode.ai/docs").catch(() => {})
           dialog.clear()
         },
         category: "System",
@@ -1103,9 +1295,7 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         evt.stopPropagation()
       }}
       onMouseUp={
-        !Flag.SENTE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT
-          ? () => Selection.copy(renderer, toast, clipboard)
-          : undefined
+        !Flag.SENTE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT ? () => Selection.copy(renderer, toast, clipboard) : undefined
       }
     >
       <Show when={Flag.SENTE_SHOW_TTFD}>
@@ -1135,4 +1325,26 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
       </Show>
     </box>
   )
+}
+
+
+// keymap は「同じ画面部品に重ねたキー割り当て層」ごとに destroyed 購読を1つ足す。
+// 入力欄などには正当に11層以上重なるため、既定上限10を超えると起動のたびに
+// MaxListenersExceededWarning が画面下に出ていた(リークではない: 層の解除時に off される)。
+// 購読数に合わせて上限だけ引き上げ、それ以外は createDefaultOpenTuiKeymap と同じ構成にする。
+function createSenteKeymap(renderer: CliRenderer) {
+  if (renderer.isDestroyed) throw new Error("Cannot create a keymap for a destroyed renderer")
+  const host = createOpenTuiKeymapHost(renderer)
+  const onTargetDestroy = host.onTargetDestroy.bind(host)
+  host.onTargetDestroy = (target, listener) => {
+    const needed = target.listenerCount(RenderableEvents.DESTROYED) + 1
+    const max = target.getMaxListeners()
+    if (max !== 0 && needed > max) target.setMaxListeners(Math.max(needed, max * 2))
+    return onTargetDestroy(target, listener)
+  }
+  const keymap = new Keymap(host)
+  registerDefaultKeys(keymap)
+  registerEnabledFields(keymap)
+  registerMetadataFields(keymap)
+  return keymap
 }

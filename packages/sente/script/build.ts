@@ -24,6 +24,17 @@ const sourcemapsFlag = process.argv.includes("--sourcemaps")
 // ~100MB bundle on every launch (measured: TUI first draw ~1.1s -> lower). Opt-in while we
 // validate it across platforms; bytecode is ESM-compatible in bun >= 1.3.
 const bytecodeFlag = process.argv.includes("--bytecode")
+// Bytecode is only switched on for the two binaries the release pipeline actually runs
+// end to end before publishing (Apple Silicon, linux x64 glibc). The other targets are
+// cross-compiled and never executed in CI, so a bytecode-only breakage there would ship
+// unnoticed. `--bytecode-all` forces it everywhere (local experiments).
+const bytecodeAll = process.argv.includes("--bytecode-all")
+const bytecodeFor = (item: { os: string; arch: string; abi?: string; avx2?: false }) =>
+  bytecodeAll ||
+  (bytecodeFlag &&
+    !item.abi &&
+    item.avx2 !== false &&
+    ((item.os === "darwin" && item.arch === "arm64") || (item.os === "linux" && item.arch === "x64")))
 const plugin = createSolidTransformPlugin()
 const skipEmbedWebUi = process.argv.includes("--skip-embed-web-ui")
 
@@ -173,7 +184,7 @@ for (const item of targets) {
     minify: true,
     sourcemap: sourcemapsFlag ? "linked" : "none",
     splitting: true,
-    bytecode: bytecodeFlag,
+    bytecode: bytecodeFor(item),
     compile: {
       autoloadBunfig: false,
       autoloadDotenv: false,
@@ -201,10 +212,17 @@ for (const item of targets) {
       OTUI_TREE_SITTER_WORKER_PATH: bunfsRoot + treeSitterWorkerPath,
       SENTE_WORKER_PATH: workerPath,
       SENTE_CHANNEL: `'${Script.channel}'`,
+      SENTE_DEV_BUILD: String(Script.dev),
       SENTE_LIBC: item.os === "linux" ? `'${item.abi ?? "glibc"}'` : "",
       ...(item.os === "linux" ? { "process.env.OPENTUI_LIBC": JSON.stringify(item.abi ?? "glibc") } : {}),
     },
   })
+
+  // Embedding the bundle invalidates the linker's ad-hoc signature, and macOS 27+
+  // SIGKILLs binaries with invalid pages. Re-sign the Sente binary ad-hoc.
+  if (item.os === "darwin" && process.platform === "darwin") {
+    await $`codesign --force --sign - dist/${name}/bin/sente`
+  }
 
   // Smoke test: only run if binary is for current platform
   if (item.os === process.platform && item.arch === process.arch && !item.abi) {
@@ -225,6 +243,8 @@ for (const item of targets) {
       {
         name,
         version: Script.version,
+        // Read by script/release-sente.sh: a developer build must never be published.
+        senteDevBuild: Script.dev,
         preferUnplugged: true,
         os: [item.os],
         cpu: [item.arch],

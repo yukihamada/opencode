@@ -1,5 +1,15 @@
 import { isRecord } from "./record"
 
+const outputLimitMessages = {
+  ja: "出力トークン上限に達したため、回答が途中で切れました。自動継続を試しましたが完了しませんでした。「続けて」と送ると続きから再開します。",
+  en: "The response hit the output token limit and was cut off. Automatic continuation did not finish it; send \"continue\" to resume from where it stopped.",
+}
+
+function outputLimitMessage() {
+  const language = process.env.TE_LANG ?? process.env.LANG ?? ""
+  return outputLimitMessages[/^ja/i.test(language) ? "ja" : "en"]
+}
+
 type ConfigIssue = { message: string; path: string[] }
 
 export function cliErrorMessage(input: unknown): string | undefined {
@@ -46,6 +56,17 @@ export function cliErrorMessage(input: unknown): string | undefined {
 
   const frontmatter = configData(input, "ConfigFrontmatterError")
   if (frontmatter) return field(frontmatter, "message") ?? ""
+
+  const remoteAuth = configData(input, "ConfigRemoteAuthError")
+  if (remoteAuth) {
+    const url = field(remoteAuth, "url")
+    const remote = field(remoteAuth, "remote")
+    return [
+      `Failed to load remote config${remote ? ` from ${remote}` : ""}: the server returned a login page instead of JSON.`,
+      "Authentication is missing or has expired (the endpoint is likely behind an SSO or identity-aware proxy).",
+      ...(url ? [`Run \`opencode auth login ${url}\` to re-authenticate.`] : []),
+    ].join("\n")
+  }
 
   const invalid = configData(input, "ConfigInvalidError")
   if (invalid) {
@@ -123,6 +144,8 @@ export function errorFormat(error: unknown): string {
 }
 
 export function errorMessage(error: unknown): string {
+  if (named(error, "MessageOutputLengthError")) return outputLimitMessage()
+
   if (error instanceof Error) {
     if (error.message) return error.message
     if (error.name) return error.name

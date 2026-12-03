@@ -4,6 +4,8 @@ import path from "path"
 import { SessionV1 } from "@sente-ai/core/v1/session"
 import os from "os"
 import { SessionID, MessageID, PartID } from "./schema"
+import { SessionAutoResume } from "./auto-resume"
+import { SessionOutputLimit } from "./output-limit"
 import { MessageV2 } from "./message-v2"
 import { SessionRevert } from "./revert"
 import { Session } from "./session"
@@ -55,7 +57,15 @@ import { ProviderV2 } from "@sente-ai/core/provider"
 import { eq } from "drizzle-orm"
 import { SessionTable } from "@sente-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
+import { SessionTodoFollowup } from "./todo-followup"
+import { SessionGoalRunner } from "./goal-runner"
+import { BackgroundJob } from "@/background/job"
+import { TuiEvent } from "@/server/tui-event"
+import { Todo } from "./todo"
 import { SessionTools } from "./tools"
+import { SessionTitle } from "./title"
+import { SessionModelFallback } from "./model-fallback"
+import { ProviderQuota } from "@/provider/quota"
 import { LLMEvent } from "@sente-ai/llm"
 
 // @ts-ignore
@@ -107,6 +117,8 @@ export interface Interface {
   readonly shell: (input: ShellInput) => Effect.Effect<SessionV1.WithParts, Session.BusyError>
   readonly command: (input: CommandInput) => Effect.Effect<SessionV1.WithParts, Image.Error>
   readonly resolvePromptParts: (template: string) => Effect.Effect<PromptInput["parts"]>
+  /** Test only: sizes of the goal runner's in-memory state (a finished goal must leave none). */
+  readonly _goalStateForTest: () => Record<string, number>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@sente/SessionPrompt") {}
@@ -141,6 +153,8 @@ const layer = Layer.effect(
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
     const database = yield* Database.Service
+    const todo = yield* Todo.Service
+    const background = yield* BackgroundJob.Service
     const { db } = database
     const ops = Effect.fn("SessionPrompt.ops")(function* () {
       return {
@@ -152,7 +166,35 @@ const layer = Layer.effect(
 
     const cancel = Effect.fn("SessionPrompt.cancel")(function* (sessionID: SessionID) {
       yield* Effect.logInfo("cancel", { "session.id": sessionID })
-      yield* state.cancel(sessionID)
+      // Interrupting is the user taking over: an active goal must not start again on its own.
+      yield* goals.cancel(sessionID)
+    })
+
+    const goals = yield* SessionGoalRunner.make({
+      sessions,
+      llm,
+      agents,
+      provider,
+      config,
+      todo,
+      background,
+      db,
+      scope,
+      toast: (message, variant = "info") =>
+        events.publish(TuiEvent.ToastShow, { message, variant, duration: 8000 }).pipe(Effect.ignore),
+      isBusy: (sessionID) => status.get(sessionID).pipe(Effect.map((current) => current.type !== "idle")),
+      cancelRun: (sessionID) => state.cancel(sessionID),
+      prompt: (input) => prompt(input as PromptInput),
+      currentModel: (sessionID) => currentModel(sessionID),
+      lastAssistant: (sessionID) => lastAssistant(sessionID),
+      defaultAgent: () => agents.defaultInfo().pipe(Effect.map((agent) => agent.name)),
+      executed: (input, messageID) =>
+        events.publish(Command.Event.Executed, {
+          name: input.command,
+          sessionID: input.sessionID,
+          arguments: input.arguments,
+          messageID,
+        }),
     })
 
     const resolvePromptParts = Effect.fn("SessionPrompt.resolvePromptParts")(function* (template: string) {
@@ -198,21 +240,24 @@ const layer = Layer.effect(
       modelID: ModelV2.ID
     }) {
       if (input.session.parentID) return
-      if (!Session.isDefaultTitle(input.session.title)) return
 
       const real = (m: SessionV1.WithParts) =>
         m.info.role === "user" && !m.parts.every((p) => "synthetic" in p && p.synthetic)
-      const idx = input.history.findIndex(real)
+      const idx = input.history.findLastIndex(real)
       if (idx === -1) return
-      if (input.history.filter(real).length !== 1) return
+      // First request with a title already set (`sente run` names the session after the
+      // prompt, or `--title`): keep it. Re-titling here would cost one extra model request
+      // on every non-interactive run. Later requests refine the title around the first goal.
+      if (!Session.isDefaultTitle(input.session.title) && input.history.filter(real).length === 1) return
 
-      const context = input.history.slice(0, idx + 1)
-      const firstUser = context[idx]
-      if (!firstUser || firstUser.info.role !== "user") return
-      const firstInfo = firstUser.info
+      const latestUser = input.history[idx]
+      if (!latestUser || latestUser.info.role !== "user") return
+      const latestInfo = latestUser.info
 
-      const subtasks = firstUser.parts.filter((p): p is SessionV1.SubtaskPart => p.type === "subtask")
-      const onlySubtasks = subtasks.length > 0 && firstUser.parts.every((p) => p.type === "subtask")
+      const userMsgs = input.history.filter(real)
+      const first = SessionTitle.messageText(userMsgs[0])
+      const later = userMsgs.slice(1).map(SessionTitle.messageText)
+      const current = Session.isDefaultTitle(input.session.title) ? undefined : input.session.title
 
       const ag = yield* agents.get("title")
       if (!ag) return
@@ -220,26 +265,22 @@ const layer = Layer.effect(
         ? yield* provider.getModel(ag.model.providerID, ag.model.modelID)
         : ((yield* provider.getSmallModel(input.providerID)) ??
           (yield* provider.getModel(input.providerID, input.modelID)))
-      const msgs = onlySubtasks
-        ? [{ role: "user" as const, content: subtasks.map((p) => p.prompt).join("\n") }]
-        : yield* MessageV2.toModelMessagesEffect(context, mdl)
       const text = yield* llm
         .stream({
           agent: ag,
-          user: firstInfo,
+          user: latestInfo,
           system: [],
           small: true,
           tools: {},
           model: mdl,
           sessionID: input.session.id,
           retries: 2,
-          messages: [{ role: "user", content: "Generate a title for this conversation:\n" }, ...msgs],
+          messages: [{ role: "user", content: SessionTitle.request({ first, later, current }) }],
         })
         .pipe(
           Stream.filter(LLMEvent.is.textDelta),
           Stream.map((e) => e.text),
           Stream.mkString,
-          Effect.orDie,
         )
       const cleaned = text
         .replace(/<think>[\s\S]*?<\/think>\s*/g, "")
@@ -248,6 +289,10 @@ const layer = Layer.effect(
         .find((line) => line.length > 0)
       if (!cleaned) return
       const t = cleaned.length > 100 ? cleaned.substring(0, 97) + "..." : cleaned
+      if (t === input.session.title) return
+      if (current && later.length && SessionTitle.echoesLatest({ candidate: t, first, latest: later[later.length - 1] }))
+        return
+      if (current && !SessionTitle.retainsCurrent({ candidate: t, current })) return
       yield* sessions
         .setTitle({ sessionID: input.session.id, title: t })
         .pipe(Effect.catchCause((cause) => Effect.logError("failed to generate title", { error: Cause.squash(cause) })))
@@ -1084,7 +1129,18 @@ const layer = Layer.effect(
         const ctx = yield* InstanceState.context
         let structured: unknown
         let step = 0
+        // Consecutive automatic resumes of this request; a turn that gets through resets it.
+        let autoResumes = 0
+        // Consecutive automatic continuations after an output-limit stop; a turn that gets through resets it.
+        let outputContinues = 0
+        // Consecutive automatic follow-ups for unfinished todos; a turn that closes them resets it.
+        let todoFollowups = 0
+        // Model used instead of the user's choice after its upstream account was blocked.
+        let fallback: { providerID: ProviderV2.ID; modelID: ModelV2.ID } | undefined
+        const blockedFamilies = new Set<string>()
+        let fallbackExhausted = false
         const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
+        yield* goals.onStart(session)
 
         while (true) {
           yield* status.set(sessionID, { type: "busy" })
@@ -1126,20 +1182,72 @@ const layer = Layer.effect(
                 callID: orphan.callID,
               })
             }
+            // An active goal decides what happens after a finished turn: the reviewer either
+            // ends it or sends one more turn. It replaces the todo follow-up while it runs
+            // (the reviewer sees open todos), so the two never both add a turn.
+            const goalNext = yield* goals.afterTurn({ session, lastUser, messages: msgs, orphan: Boolean(orphan) })
+            if (goalNext === "continue") continue
+            if (goalNext === "break") break
+            // A finished turn with unfinished todos usually means the list was left
+            // stale. Ask the model to finish or close them, bounded so it cannot loop.
+            const openTodos = session.parentID ? [] : SessionTodoFollowup.unfinished(yield* todo.get(sessionID))
+            if (openTodos.length > 0 && !orphan && SessionTodoFollowup.canFollowup(todoFollowups)) {
+              todoFollowups++
+              const followupMsg: SessionV1.User = {
+                id: MessageID.ascending(),
+                role: "user",
+                sessionID,
+                time: { created: Date.now() },
+                agent: lastUser.agent,
+                model: lastUser.model,
+              }
+              yield* sessions.updateMessage(followupMsg)
+              yield* sessions.updatePart({
+                id: PartID.ascending(),
+                messageID: followupMsg.id,
+                sessionID,
+                type: "text",
+                synthetic: true,
+                text: SessionTodoFollowup.followupPrompt(openTodos),
+                time: { start: Date.now(), end: Date.now() },
+              })
+              yield* Effect.logInfo("todo followup", {
+                "session.id": sessionID,
+                attempt: todoFollowups,
+                remaining: openTodos.length,
+              })
+              continue
+            }
             yield* Effect.logInfo("exiting loop", { "session.id": sessionID })
             break
           }
 
+          if (yield* goals.beforeStep(session)) break
+
           step++
-          if (step === 1)
+          // Titling is best-effort: a provider error must not fail the turn, but it must
+          // also not vanish silently (the session would keep its default title forever).
+          if (step === 1 || lastAssistant?.parentID !== lastUser.id)
             yield* title({
               session,
               modelID: lastUser.model.modelID,
               providerID: lastUser.model.providerID,
               history: msgs,
-            }).pipe(Effect.ignore, Effect.forkIn(scope))
+            }).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("failed to generate title", {
+                  "session.id": sessionID,
+                  cause: Cause.pretty(cause),
+                }),
+              ),
+              Effect.forkIn(scope),
+            )
 
-          const model = yield* getModel(lastUser.model.providerID, lastUser.model.modelID, sessionID)
+          const model = yield* getModel(
+            fallback?.providerID ?? lastUser.model.providerID,
+            fallback?.modelID ?? lastUser.model.modelID,
+            sessionID,
+          )
           const task = tasks.pop()
 
           if (task?.type === "subtask") {
@@ -1211,11 +1319,16 @@ const layer = Layer.effect(
             yield* sessions.updateMessage(msg)
           })
 
+          // How long to wait before running this turn again after `error`; undefined = do not resume.
+          const resumeWait = (error: SessionV1.Assistant["error"]) =>
+            SessionAutoResume.recoverable(error) ? SessionAutoResume.resumeDelay(autoResumes + 1) : undefined
           const handle = yield* processor
             .create({
               assistantMessage: msg,
               sessionID,
               model,
+              resumes: (error) =>
+                resumeWait(error) !== undefined || (SessionModelFallback.blocked(error) && !fallbackExhausted),
             })
             .pipe(Effect.onInterrupt(() => finalizeInterruptedAssistant))
 
@@ -1260,7 +1373,11 @@ const layer = Layer.effect(
               sys.environment(model),
               instruction.system().pipe(Effect.orDie),
               sys.mcp(agent, session.permission),
-              MessageV2.toModelMessagesEffect(msgs, model),
+              MessageV2.toModelMessagesEffect(msgs, model).pipe(
+                Effect.flatMap((modelMsgs) =>
+                  goals.modelMessages(session, modelMsgs, msgs, (text) => ({ role: "user" as const, content: text })),
+                ),
+              ),
             ])
             const system = [
               ...env,
@@ -1307,6 +1424,49 @@ const layer = Layer.effect(
               return "break" as const
             }
 
+            if (handle.message.finish === "length" && !handle.message.error) {
+              // The model ran out of output tokens. Usually it has more to say, so ask
+              // it to resume from where it stopped instead of ending the turn with an
+              // error. Bounded, because each continuation is a billed request and a
+              // model that keeps overrunning must not loop forever.
+              if (SessionOutputLimit.canContinue(outputContinues)) {
+                outputContinues++
+                const continueMsg: SessionV1.User = {
+                  id: MessageID.ascending(),
+                  role: "user",
+                  sessionID,
+                  time: { created: Date.now() },
+                  agent: lastUser.agent,
+                  model: lastUser.model,
+                }
+                yield* sessions.updateMessage(continueMsg)
+                yield* sessions.updatePart({
+                  id: PartID.ascending(),
+                  messageID: continueMsg.id,
+                  sessionID,
+                  type: "text",
+                  synthetic: true,
+                  text: SessionOutputLimit.continuePrompt(),
+                  time: { start: Date.now(), end: Date.now() },
+                })
+                yield* Effect.logInfo("output limit continue", {
+                  "session.id": sessionID,
+                  attempt: outputContinues,
+                })
+                yield* status.set(sessionID, {
+                  type: "retry",
+                  attempt: outputContinues,
+                  message: SessionOutputLimit.continueNote(outputContinues),
+                  next: Date.now(),
+                })
+                return "continue" as const
+              }
+              handle.message.error = new SessionV1.OutputLengthError({}).toObject()
+              yield* sessions.updateMessage(handle.message)
+              yield* events.publish(Session.Event.Error, { sessionID, error: handle.message.error })
+              return "break" as const
+            }
+
             const finished = handle.message.finish && !["tool-calls", "unknown"].includes(handle.message.finish)
             if (finished && !handle.message.error) {
               // Surface any content-filter finish (e.g. Anthropic stop_reason:
@@ -1331,8 +1491,84 @@ const layer = Layer.effect(
               }
             }
 
-            if (result === "stop") return "break" as const
+            if (result === "stop" && SessionModelFallback.blocked(handle.message.error)) {
+              // The upstream account behind this model is blocked (balance or key). Retrying the same
+              // model cannot help, so continue on another configured model from a different family.
+              blockedFamilies.add(SessionModelFallback.family(model.api.id))
+              const cfg = yield* config.get()
+              let next: { providerID: ProviderV2.ID; modelID: ModelV2.ID; label: string } | undefined
+              for (const ref of SessionModelFallback.candidates(cfg)) {
+                const exit = yield* provider
+                  .getModel(ProviderV2.ID.make(ref.providerID), ModelV2.ID.make(ref.modelID))
+                  .pipe(Effect.exit)
+                if (!Exit.isSuccess(exit)) continue
+                if (blockedFamilies.has(SessionModelFallback.family(exit.value.api.id))) continue
+                next = {
+                  providerID: exit.value.providerID,
+                  modelID: exit.value.id,
+                  label: exit.value.api.id,
+                }
+                break
+              }
+              if (next) {
+                fallback = { providerID: next.providerID, modelID: next.modelID }
+                yield* Effect.logWarning("model fallback after upstream account block", {
+                  "session.id": sessionID,
+                  from: model.api.id,
+                  to: next.label,
+                })
+                yield* status.set(sessionID, {
+                  type: "retry",
+                  attempt: 1,
+                  message: SessionModelFallback.note(model.api.id, next.label, ProviderQuota.language()),
+                  next: Date.now(),
+                })
+                return "continue" as const
+              }
+              fallbackExhausted = true
+              if (resumeWait(handle.message.error) === undefined) {
+                yield* events.publish(Session.Event.Error, { sessionID, error: handle.message.error })
+                return "break" as const
+              }
+            }
+
+            if (result === "stop") {
+              // The request's own retries ran out on a transient failure. Wait, then run the
+              // turn again; while waiting the session shows as retrying, not as failed.
+              const wait = resumeWait(handle.message.error)
+              if (wait === undefined) return "break" as const
+              autoResumes++
+              yield* Effect.logInfo("auto resume", { "session.id": sessionID, attempt: autoResumes, wait })
+              yield* status.set(sessionID, {
+                type: "retry",
+                attempt: autoResumes,
+                message: SessionAutoResume.resumeNote(autoResumes),
+                next: Date.now() + wait,
+              })
+              yield* Effect.sleep(`${wait} millis`)
+              yield* status.set(sessionID, { type: "busy" })
+              return "continue" as const
+            }
+            if (result === "continue") {
+              autoResumes = 0
+              outputContinues = 0
+            }
             if (result === "compact") {
+              // A compaction message would replace lastUser and bypass the loop's
+              // finished-turn check, causing an unsolicited summary/continue loop.
+              // Defer compaction until new input unless tool results still need a turn.
+              if (finished) {
+                const parts = yield* MessageV2.parts(handle.message.id).pipe(
+                  Effect.provideService(Database.Service, database),
+                )
+                if (
+                  !parts.some(
+                    (part) =>
+                      part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
+                  )
+                )
+                  return "continue" as const
+              }
               yield* compaction.create({
                 sessionID,
                 agent: lastUser.agent,
@@ -1358,7 +1594,11 @@ const layer = Layer.effect(
     const loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.loop")(function* (
       input: LoopInput,
     ) {
-      return yield* state.ensureRunning(input.sessionID, lastAssistant(input.sessionID), runLoop(input.sessionID))
+      return yield* state.ensureRunning(
+        input.sessionID,
+        lastAssistant(input.sessionID),
+        runLoop(input.sessionID).pipe(Effect.onExit((exit) => goals.afterLoop(input.sessionID, exit))),
+      )
     })
 
     const shell: (input: ShellInput) => Effect.Effect<SessionV1.WithParts, Session.BusyError> = Effect.fn(
@@ -1381,6 +1621,12 @@ const layer = Layer.effect(
         const error = new NamedError.Unknown({ message: `Command not found: "${input.command}".${hint}` })
         yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error: error.toObject() })
         throw error
+      }
+      // The built-in /goal runs the goal loop (session/goal-runner.ts); undefined means a user's
+      // own `goal` command runs as a normal template below.
+      if (input.command === Command.Default.GOAL) {
+        const handled = yield* goals.command(input)
+        if (handled) return handled
       }
       const agentName = cmd.agent ?? input.agent
 
@@ -1485,6 +1731,7 @@ const layer = Layer.effect(
         agent: userAgent,
         parts,
         variant: input.variant,
+        noReply: input.noReply,
       })
       yield* events.publish(Command.Event.Executed, {
         name: input.command,
@@ -1502,6 +1749,7 @@ const layer = Layer.effect(
       shell,
       command,
       resolvePromptParts,
+      _goalStateForTest: goals.snapshotForTest,
     })
   }),
 )
@@ -1556,6 +1804,7 @@ export const CommandInput = Schema.Struct({
   arguments: Schema.String,
   command: Schema.String,
   variant: Schema.optional(Schema.String),
+  noReply: Schema.optional(Schema.Boolean),
   // Inlined (no identifier annotation) to keep the original SDK output — the
   // PromptInput call site below references FilePartInput by ref via the
   // Schema export in message-v2.ts.
@@ -1640,6 +1889,8 @@ export const node = LayerNode.make({
     EventV2Bridge.node,
     RuntimeFlags.node,
     Database.node,
+    Todo.node,
+    BackgroundJob.node,
   ],
 })
 

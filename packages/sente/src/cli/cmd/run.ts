@@ -24,7 +24,11 @@ import { EOL } from "os"
 import { Filesystem } from "@/util/filesystem"
 import { createSenteClient, type SenteClient, type ToolPart } from "@sente-ai/sdk/v2"
 import { FormatError, FormatUnknownError } from "../error"
-import { INTERACTIVE_INPUT_ERROR, resolveInteractiveStdin } from "./run/runtime.stdin"
+import { INTERACTIVE_INPUT_ERROR, readRunStdin, resolveInteractiveStdin } from "./run/runtime.stdin"
+import { ExitCode, diagnostic, exitCodeForError } from "../exit-code"
+import { Unattended } from "@/permission/unattended"
+import { ShellSandbox } from "@/tool/shell/sandbox"
+import { ShellID } from "@/tool/shell/id"
 
 type ModelInput = Parameters<SenteClient["session"]["prompt"]>[0]["model"]
 
@@ -87,6 +91,33 @@ function formatRunError(error: unknown) {
   return FormatError(error) ?? FormatUnknownError(error)
 }
 
+type RunMetric = {
+  sessionID: string
+  directory: string
+  model?: string
+  agent?: string
+  prompt: string
+  outcome: "completed" | "error"
+  error?: string
+  exitCode: number
+  startedAt: number
+  durationMs: number
+}
+
+// Append-only JSONL ledger for model-completion-rate analysis. Recording is
+// best-effort: a write failure must never break a run.
+async function recordRunMetric(metric: RunMetric) {
+  try {
+    const { Global } = await import("@sente-ai/core/global")
+    const file = path.join(Global.Path.state, "run-metrics.jsonl")
+    const { mkdir, appendFile } = await import("node:fs/promises")
+    await mkdir(path.dirname(file), { recursive: true })
+    await appendFile(file, JSON.stringify(metric) + EOL)
+  } catch {
+    // best-effort only
+  }
+}
+
 async function tool(part: ToolPart) {
   try {
     const { toolInlineInfo } = await import("./run/tool")
@@ -123,9 +154,21 @@ async function toolError(part: ToolPart) {
   }
 }
 
+// How many refusals a non-interactive run answers with feedback before it gives up.
+// The model normally adapts after one or two; past this it is retrying the same thing.
+export const AUTO_REJECT_LIMIT = 8
+
+export function autoRejectFeedback(what: string) {
+  return [
+    `Not executed: ${what} needs approval, and this run is non-interactive so nobody can approve it.`,
+    "Do not retry it or an equivalent command. Continue with the tools that are allowed (reading, searching and editing files in the working directory).",
+    "When you finish, say plainly what you could not run or verify because of this.",
+  ].join(" ")
+}
+
 export const RunCommand = effectCmd({
   command: "run [message..]",
-  describe: "run opencode with a message",
+  describe: "run sente with a message",
   // --attach connects to a remote server (no local instance needed); the
   // default path runs an in-process server and needs the project instance.
   instance: (args) => !args.attach,
@@ -143,6 +186,19 @@ export const RunCommand = effectCmd({
       .option("command", {
         describe: "the command to run, use message for args",
         type: "string",
+      })
+      .option("goal", {
+        describe:
+          "keep working until a reviewer agrees this condition is met (same as /goal); stops at --goal-budget, --goal-max-rounds, a repeated gap or a blocker; exits 8 if unmet",
+        type: "string",
+      })
+      .option("goal-budget", {
+        describe: "USD the goal may spend, turns and reviews together, even with --auto (default 3, or SENTE_GOAL_BUDGET_USD)",
+        type: "number",
+      })
+      .option("goal-max-rounds", {
+        describe: "most automatic continuations for --goal (default 20, or SENTE_GOAL_MAX_ROUNDS)",
+        type: "number",
       })
       .option("continue", {
         alias: ["c"],
@@ -189,7 +245,7 @@ export const RunCommand = effectCmd({
       })
       .option("attach", {
         type: "string",
-        describe: "attach to a running opencode server (e.g., http://localhost:4096)",
+        describe: "attach to a running sente server (e.g., http://localhost:4096)",
       })
       .option("password", {
         alias: ["p"],
@@ -244,6 +300,16 @@ export const RunCommand = effectCmd({
         describe: "auto-approve permissions that are not explicitly denied (dangerous!)",
         default: false,
       })
+      .option("unattended", {
+        type: "boolean",
+        describe:
+          "no one is watching: auto-approve only what the unattended policy allows (~/.config/sente/unattended.json, agent frontmatter sente.permissions; read-only by default), refuse the rest and exit 7",
+        default: false,
+      })
+      .option("unattended-policy", {
+        type: "string",
+        describe: "policy file for --unattended (implies --unattended)",
+      })
       .option("yolo", {
         type: "boolean",
         hidden: true,
@@ -268,14 +334,43 @@ export const RunCommand = effectCmd({
     const agentSvc = yield* Agent.Service
     const flags = yield* RuntimeFlags.Service
     const localInstance = yield* InstanceRef
+    // `--attach` talks to another machine's database; only warn about the local one.
+    if (!args.attach) {
+      const { Database } = yield* Effect.promise(() => import("@sente-ai/core/database/database"))
+      const { DatabaseSibling } = yield* Effect.promise(() => import("@sente-ai/core/database/sibling"))
+      const notice = yield* DatabaseSibling.startupNotice(Database.path())
+      // stderr only: stdout stays the answer (or a pure event stream under --format json).
+      if (notice)
+        process.stderr.write(
+          (args.format === "json"
+            ? JSON.stringify({ type: "warning", level: "warn", timestamp: Date.now(), message: notice })
+            : UI.Style.TEXT_WARNING_BOLD + "! " + UI.Style.TEXT_NORMAL + notice) + EOL,
+        )
+    }
     yield* Effect.promise(async () => {
       const rawMessage = [...args.message, ...(args["--"] || [])].join(" ")
       const interactive = args.mini
+      // A one-shot run has nobody to act on an automatic todo follow-up, and the
+      // extra billed turn would push it past its cost limit. Mark the process so
+      // the in-process server skips the follow-up.
+      if (!interactive) process.env.SENTE_NONINTERACTIVE = "1"
       const auto = args.auto || args.yolo || args["dangerously-skip-permissions"]
+      const unattendedPolicy = args["unattended-policy"] || process.env["SENTE_UNATTENDED_POLICY"] || undefined
+      const unattended = args.unattended || Boolean(unattendedPolicy) || process.env["SENTE_UNATTENDED"] === "1"
       const thinking = interactive ? (args.thinking ?? true) : (args.thinking ?? false)
-      const die = (message: string): never => {
-        UI.error(message)
-        process.exit(1)
+      // Usage errors are the one class of failure that can fire before a session
+      // exists. Under `--format json` they still go to stderr — stdout must stay
+      // a pure event stream — but as a structured record so a caller can read
+      // the reason without scraping ANSI off the terminal.
+      function die(message: string, code: ExitCode = ExitCode.User): never {
+        if (args.format === "json") {
+          process.stderr.write(
+            JSON.stringify({ type: "error", level: "fatal", timestamp: Date.now(), exitCode: code, message }) + EOL,
+          )
+        } else {
+          UI.error(message)
+        }
+        return process.exit(code)
       }
       const dieInteractive = (error: unknown): never => {
         if (error instanceof Error && error.message === INTERACTIVE_INPUT_ERROR) {
@@ -288,6 +383,28 @@ export const RunCommand = effectCmd({
       let message = [...args.message, ...(args["--"] || [])]
         .map((arg) => (arg.includes(" ") ? `"${arg.replace(/"/g, '\\"')}"` : arg))
         .join(" ")
+
+      // `--goal <condition>` is `--command goal [--budget N] [--max-rounds N] <condition>`. The
+      // limits travel in the command arguments, so they reach an --attach server too.
+      if (args.goal !== undefined) {
+        if (args.command) die("--goal cannot be used with --command")
+        if (!args.goal.trim()) die("--goal needs a condition")
+        const rounds = args["goal-max-rounds"]
+        if (rounds !== undefined && (!Number.isInteger(rounds) || rounds < 1))
+          die("--goal-max-rounds must be a positive integer")
+        const budget = args["goal-budget"]
+        if (budget !== undefined && !(Number.isFinite(budget) && budget > 0)) die("--goal-budget must be a positive amount")
+        args.command = "goal"
+        // `--loop`: --goal always means the built-in loop, even next to a user's own goal command.
+        message = [
+          "--loop",
+          ...(budget !== undefined ? [`--budget ${budget}`] : []),
+          ...(rounds !== undefined ? [`--max-rounds ${rounds}`] : []),
+          [args.goal, message].filter((item) => item.trim()).join("\n\n"),
+        ].join(" ")
+      } else if (args["goal-max-rounds"] !== undefined || args["goal-budget"] !== undefined) {
+        die("--goal-max-rounds and --goal-budget need --goal")
+      }
 
       if (interactive && args.command) {
         die("--mini cannot be used with --command")
@@ -320,6 +437,27 @@ export const RunCommand = effectCmd({
         die("--mini requires a TTY stdout")
       }
 
+      if (unattended && auto) {
+        die("--unattended cannot be combined with --auto/--yolo: pick the allowlist or the blanket approval")
+      }
+
+      if (unattended && interactive) {
+        die("--unattended is for non-interactive runs")
+      }
+
+      if (unattended && args.attach) {
+        die("--unattended cannot enforce its policy on a remote server (--attach)")
+      }
+
+      // Confined execution needs the tool to run in this process, and is only for runs nobody can answer.
+      // On by default where Seatbelt exists (macOS): otherwise a run refuses to execute its own checks
+      // (`python3 x.py`, `sh verify.sh`) and finishes unverified. SENTE_SHELL_SANDBOX=0 turns it off.
+      const sandbox = process.env["SENTE_SHELL_SANDBOX"]
+      if (sandbox !== "0" && !interactive && !args.attach && !unattended) {
+        if (!ShellSandbox.enable() && sandbox === "1")
+          process.stderr.write("SENTE_SHELL_SANDBOX=1 ignored: sandbox-exec is not available" + EOL)
+      }
+
       if (interactive) {
         try {
           resolveInteractiveStdin().cleanup?.()
@@ -339,8 +477,7 @@ export const RunCommand = effectCmd({
           process.chdir(path.isAbsolute(args.dir) ? args.dir : path.join(root, args.dir))
           return process.cwd()
         } catch {
-          UI.error("Failed to change directory to " + args.dir)
-          process.exit(1)
+          die("Failed to change directory to " + args.dir)
         }
       })()
       const attachHeaders = args.attach
@@ -361,15 +498,13 @@ export const RunCommand = effectCmd({
         for (const filePath of list) {
           const resolvedPath = path.resolve(args.attach ? root : (directory ?? root), filePath)
           if (!(await Filesystem.exists(resolvedPath))) {
-            UI.error(`File not found: ${filePath}`)
-            process.exit(1)
+            die(`File not found: ${filePath}`)
           }
 
           const stat = Filesystem.stat(resolvedPath)
           const isDirectory = stat?.isDirectory() ?? false
           if (args.attach && isDirectory) {
-            UI.error(`Cannot attach local directory without a shared filesystem: ${filePath}`)
-            process.exit(1)
+            die(`Cannot attach local directory without a shared filesystem: ${filePath}`)
           }
 
           const content = await (async () => {
@@ -378,8 +513,7 @@ export const RunCommand = effectCmd({
             try {
               const opened = await handle.stat()
               if (!opened.isFile() || Number(opened.size) > ATTACH_FILE_MAX_BYTES) {
-                UI.error(`Cannot attach local file larger than 10 MiB or a special file: ${filePath}`)
-                process.exit(1)
+                die(`Cannot attach local file larger than 10 MiB or a special file: ${filePath}`)
               }
               if (opened.size === 0) return Buffer.alloc(0)
               const buffer = Buffer.alloc(Number(opened.size))
@@ -413,18 +547,16 @@ export const RunCommand = effectCmd({
         }
       }
 
-      const piped = process.stdin.isTTY ? undefined : await Bun.stdin.text()
+      const piped = await readRunStdin({ hasMessage: Boolean(message?.trim()) })
       message = resolveRunInput(message, piped) ?? ""
       const initialInput = resolveRunInput(rawMessage, piped)
 
       if (message.trim().length === 0 && !args.command && !interactive) {
-        UI.error("You must provide a message or a command")
-        process.exit(1)
+        die("You must provide a message or a command")
       }
 
       if (args.fork && !args.continue && !args.session) {
-        UI.error("--fork requires --continue or --session")
-        process.exit(1)
+        die("--fork requires --continue or --session")
       }
 
       const rules: PermissionV1.Ruleset = interactive
@@ -448,9 +580,11 @@ export const RunCommand = effectCmd({
           ]
 
       function title() {
-        if (args.title === undefined) return
-        if (args.title !== "") return args.title
-        return message.slice(0, 50) + (message.length > 50 ? "..." : "")
+        // A one-shot run has no session list to pick from, so naming the session
+        // must not cost a second model request. `--title <text>` still wins.
+        if (args.title === undefined && interactive) return
+        if (args.title) return args.title
+        return message.slice(0, 50) + (message.length > 50 ? "..." : "") || undefined
       }
 
       async function session(sdk: SenteClient): Promise<SessionInfo | undefined> {
@@ -462,8 +596,7 @@ export const RunCommand = effectCmd({
             .catch(() => undefined)
 
           if (!current?.data) {
-            UI.error("Session not found")
-            process.exit(1)
+            die("Session not found")
           }
 
           if (args.fork) {
@@ -538,12 +671,12 @@ export const RunCommand = effectCmd({
         if (cfg.data.share !== "auto" && !flags.autoShare && !args.share) return
         const res = await sdk.session.share({ sessionID }).catch((error) => {
           if (error instanceof Error && error.message.includes("disabled")) {
-            UI.println(UI.Style.TEXT_DANGER_BOLD + "!  " + error.message)
+            diag("warn", error.message)
           }
           return { error }
         })
         if (!res.error && "data" in res && res.data?.share?.url) {
-          UI.println(UI.Style.TEXT_INFO_BOLD + "~  " + res.data.share.url)
+          diag("info", res.data.share.url, { url: res.data.share.url })
         }
       }
 
@@ -588,9 +721,26 @@ export const RunCommand = effectCmd({
           return next
         }
 
-        UI.error("Failed to resolve remote directory")
-        process.exit(1)
+        die("Failed to resolve remote directory")
       }
+
+      // Diagnostics (warnings, share URLs, permission notices) go to stderr in
+      // both formats. Under `--format json` they become structured records so a
+      // machine consumer never has to scrape ANSI-styled prose off stderr:
+      // stdout stays a pure event stream, stderr stays a pure diagnostic stream.
+      //
+      // Declared on the outer scope because agent/fallback warnings fire before
+      // a session is resolved; `sessionID` is simply omitted for those.
+      function diag(level: "warn" | "info", message: string, data?: Record<string, unknown>) {
+        if (args.format === "json") {
+          process.stderr.write(JSON.stringify(diagnostic(level, message, { sessionID, data })) + EOL)
+          return
+        }
+        const style = level === "warn" ? UI.Style.TEXT_WARNING_BOLD : UI.Style.TEXT_INFO_BOLD
+        UI.println(style + (level === "warn" ? "!  " : "~  ") + UI.Style.TEXT_NORMAL + message)
+      }
+
+      let sessionID: string | undefined
 
       async function localAgent() {
         if (!args.agent) return undefined
@@ -600,19 +750,13 @@ export const RunCommand = effectCmd({
           agentSvc.get(name).pipe(Effect.provideService(InstanceRef, localInstance)),
         )
         if (!entry) {
-          UI.println(
-            UI.Style.TEXT_WARNING_BOLD + "!",
-            UI.Style.TEXT_NORMAL,
-            `agent "${name}" not found. Falling back to default agent`,
-          )
+          diag("warn", `agent "${name}" not found. Falling back to default agent`, { agent: name })
           return undefined
         }
         if (entry.mode === "subagent") {
-          UI.println(
-            UI.Style.TEXT_WARNING_BOLD + "!",
-            UI.Style.TEXT_NORMAL,
-            `agent "${name}" is a subagent, not a primary agent. Falling back to default agent`,
-          )
+          diag("warn", `agent "${name}" is a subagent, not a primary agent. Falling back to default agent`, {
+            agent: name,
+          })
           return undefined
         }
         return name
@@ -628,30 +772,22 @@ export const RunCommand = effectCmd({
           .catch(() => undefined)
 
         if (!modes) {
-          UI.println(
-            UI.Style.TEXT_WARNING_BOLD + "!",
-            UI.Style.TEXT_NORMAL,
-            `failed to list agents from ${args.attach}. Falling back to default agent`,
-          )
+          diag("warn", `failed to list agents from ${args.attach}. Falling back to default agent`, {
+            relay: args.attach,
+          })
           return undefined
         }
 
         const agent = modes.find((a) => a.name === name)
         if (!agent) {
-          UI.println(
-            UI.Style.TEXT_WARNING_BOLD + "!",
-            UI.Style.TEXT_NORMAL,
-            `agent "${name}" not found. Falling back to default agent`,
-          )
+          diag("warn", `agent "${name}" not found. Falling back to default agent`, { agent: name })
           return undefined
         }
 
         if (agent.mode === "subagent") {
-          UI.println(
-            UI.Style.TEXT_WARNING_BOLD + "!",
-            UI.Style.TEXT_NORMAL,
-            `agent "${name}" is a subagent, not a primary agent. Falling back to default agent`,
-          )
+          diag("warn", `agent "${name}" is a subagent, not a primary agent. Falling back to default agent`, {
+            agent: name,
+          })
           return undefined
         }
 
@@ -670,10 +806,9 @@ export const RunCommand = effectCmd({
       async function execute(sdk: SenteClient) {
         const sess = await session(sdk)
         if (!sess?.id) {
-          UI.error("Session not found")
-          process.exit(1)
+          die("Session not found")
         }
-        const sessionID = sess.id
+        sessionID = sess.id
 
         function emit(type: string, data: Record<string, unknown>) {
           if (args.format === "json") {
@@ -698,6 +833,11 @@ export const RunCommand = effectCmd({
           const toggles = new Map<string, boolean>()
           const sessions = new Set([sessionID])
           let error: string | undefined
+          // Raw error objects are kept so the process can exit with a code the
+          // caller can branch on. The first fatal error wins — later ones are
+          // still printed, but they don't downgrade the classification.
+          let code: ExitCode | undefined
+          let refused = 0
 
           for await (const event of events.stream) {
             if (event.type === "session.created" && event.properties.info.parentID) {
@@ -751,6 +891,9 @@ export const RunCommand = effectCmd({
               }
 
               if (part.type === "text" && part.time?.end) {
+                // The goal's closing line is reported once, with the outcome (stderr, or the
+                // `goal` event with --format json); keep the answer stream to the answer.
+                if (typeof part.metadata?.goal === "object") continue
                 if (emit("text", { part })) continue
                 const text = part.text.trim()
                 if (!text) continue
@@ -786,7 +929,8 @@ export const RunCommand = effectCmd({
                 err = String(props.error.data.message)
               }
               error = error ? error + EOL + err : err
-              if (emit("error", { error: props.error })) continue
+              code = code ?? exitCodeForError(props.error)
+              if (emit("error", { error: props.error, exitCode: exitCodeForError(props.error) })) continue
               UI.error(err)
             }
 
@@ -802,17 +946,47 @@ export const RunCommand = effectCmd({
               const permission = event.properties
               if (!sessions.has(permission.sessionID)) continue
 
+              // A shell command the tool offered for confinement: approve it on that condition
+              // instead of refusing it, so the agent can run and check its own work.
+              const token = permission.metadata?.["sandbox"]
+              if (!auto && permission.permission === ShellID.ToolID && typeof token === "string" && ShellSandbox.enabled()) {
+                ShellSandbox.granted.add(token)
+                diag("info", `permission requested: bash (${permission.patterns.join(", ")}); running sandboxed`, {
+                  permission: permission.permission,
+                  patterns: permission.patterns,
+                })
+                await client.permission.reply({ requestID: permission.id, reply: "once" })
+                continue
+              }
+
               if (auto) {
                 await client.permission.reply({
                   requestID: permission.id,
                   reply: "once",
                 })
               } else {
-                UI.println(
-                  UI.Style.TEXT_WARNING_BOLD + "!",
-                  UI.Style.TEXT_NORMAL +
-                    `permission requested: ${permission.permission} (${permission.patterns.join(", ")}); auto-rejecting`,
-                )
+                refused++
+                const what = `${permission.permission} (${permission.patterns.join(", ")})`
+                diag("warn", `permission requested: ${what}; auto-rejecting`, {
+                  permission: permission.permission,
+                  patterns: permission.patterns,
+                })
+                // A bare reject ends the turn: the run would exit 0 having done
+                // nothing, with no word from the model. Nobody is here to ask, so
+                // tell the model why and let it finish the work another way.
+                if (refused <= AUTO_REJECT_LIMIT) {
+                  await client.permission.reply({
+                    requestID: permission.id,
+                    reply: "reject",
+                    message: autoRejectFeedback(what),
+                  })
+                  continue
+                }
+                const stopped = `stopped after ${refused} actions this run is not allowed to take; last: ${what}`
+                error = error ? error + EOL + stopped : stopped
+                code = code ?? ExitCode.PermissionDenied
+                if (!emit("error", { error: { name: "PermissionDenied", data: { message: stopped } }, exitCode: code }))
+                  UI.error(stopped)
                 await client.permission.reply({
                   requestID: permission.id,
                   reply: "reject",
@@ -820,7 +994,7 @@ export const RunCommand = effectCmd({
               }
             }
           }
-          return error
+          return { error, code }
         }
         const cwd = args.attach ? (directory ?? sess.directory ?? (await current(sdk))) : (directory ?? root)
         const client = args.attach ? attachSDK(cwd) : sdk
@@ -834,15 +1008,38 @@ export const RunCommand = effectCmd({
           const events = await client.event.subscribe()
           const completed = loop(client, events).catch((e) => {
             console.error(e)
-            process.exitCode = 1
+            return { error: String(e), code: ExitCode.Other as ExitCode }
           })
+          const startedAt = Date.now()
+          let recorded = false
+          async function record(outcome: "completed" | "error", error?: string, exitCode = 0) {
+            if (args.attach || recorded) return
+            recorded = true
+            await recordRunMetric({
+              sessionID: sessionID!,
+              directory: cwd,
+              model: args.model,
+              agent,
+              prompt: message,
+              outcome,
+              error,
+              exitCode,
+              startedAt,
+              durationMs: Date.now() - startedAt,
+            })
+          }
           async function finish() {
-            if (args.attach) return
-            const error = await completed
-            if (error) process.exitCode = 1
+            const result = await completed
+            if (result?.error) process.exitCode = result.code ?? ExitCode.Other
+            await record(
+              result?.error ? "error" : "completed",
+              result?.error,
+              typeof process.exitCode === "number" ? process.exitCode : 0,
+            )
           }
 
           if (args.command) {
+            const sent = Date.now()
             const result = await client.session.command({
               sessionID,
               agent,
@@ -852,8 +1049,30 @@ export const RunCommand = effectCmd({
               variant: args.variant,
             })
             if (result.error) {
-              if (!emit("error", { error: result.error })) UI.error(formatRunError(result.error))
-              process.exitCode = 1
+              const code = exitCodeForError(result.error)
+              if (!emit("error", { error: result.error, exitCode: code })) UI.error(formatRunError(result.error))
+              process.exitCode = code
+              await record("error", formatRunError(result.error), typeof code === "number" ? code : 1)
+              return
+            }
+            if (args.goal !== undefined) {
+              // The command returns once the goal loop is done. Say how it ended, and exit
+              // non-zero unless the reviewer agreed the condition is met.
+              const { SessionGoal } = await import("../../session/goal")
+              const info = await client.session.get({ sessionID }).catch(() => undefined)
+              const goal = SessionGoal.read(info?.data?.metadata)
+              if (goal) {
+                if (!emit("goal", { goal })) process.stderr.write(SessionGoal.settledNote(goal) + EOL)
+              }
+              if (goal?.status !== "complete") process.exitCode = ExitCode.GoalUnmet
+            }
+            // A /goal that started no turn (no reviewer model, show, clear) never makes the
+            // session busy, so no idle event would ever arrive to end the wait.
+            const ran =
+              args.command !== "goal" ||
+              (result.data?.info.role === "assistant" && result.data.info.time.created >= sent)
+            if (!ran) {
+              await record("completed", undefined, typeof process.exitCode === "number" ? process.exitCode : 0)
               return
             }
             await finish()
@@ -869,8 +1088,10 @@ export const RunCommand = effectCmd({
             parts: [...files, { type: "text", text: message }],
           })
           if (result.error) {
-            if (!emit("error", { error: result.error })) UI.error(formatRunError(result.error))
-            process.exitCode = 1
+            const code = exitCodeForError(result.error)
+            if (!emit("error", { error: result.error, exitCode: code })) UI.error(formatRunError(result.error))
+            process.exitCode = code
+            await record("error", formatRunError(result.error), typeof code === "number" ? code : 1)
             return
           }
           await finish()
@@ -945,6 +1166,47 @@ export const RunCommand = effectCmd({
         return await execute(sdk)
       }
 
+      if (unattended) {
+        let agentPermissions: unknown
+        if (args.agent) {
+          const entry = await Effect.runPromise(
+            agentSvc.get(args.agent).pipe(Effect.provideService(InstanceRef, localInstance)),
+          )
+          const sente = (entry?.options as Record<string, unknown> | undefined)?.["sente"]
+          if (sente && typeof sente === "object") agentPermissions = (sente as Record<string, unknown>)["permissions"]
+        }
+        let policy: Unattended.Policy
+        try {
+          policy = Unattended.resolve({ file: unattendedPolicy, agent: args.agent, agentPermissions })
+        } catch (error) {
+          return die(error instanceof Error ? error.message : String(error))
+        }
+        const log = Unattended.defaultLogPath()
+        Unattended.activate(policy, {
+          log,
+          onDecision: (decision) => {
+            if (decision.allow) return
+            diag(
+              "warn",
+              `unattended: refused ${decision.permission} "${decision.pattern ?? "*"}" — ${decision.reason}`,
+              {
+                permission: decision.permission,
+                pattern: decision.pattern,
+                danger: decision.danger,
+              },
+            )
+          },
+        })
+        diag(
+          "info",
+          `unattended mode — policy: ${policy.sources.join(" + ")}; refusals exit ${ExitCode.PermissionDenied}, log: ${log}`,
+          {
+            sources: policy.sources,
+            log,
+          },
+        )
+      }
+
       const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const { Server } = await import("@/server/server")
         const request = new Request(input, init)
@@ -959,6 +1221,20 @@ export const RunCommand = effectCmd({
         directory,
       })
       await execute(sdk)
+      if (unattended) {
+        const refused = Unattended.denials()
+        if (refused.length) {
+          diag(
+            "warn",
+            `unattended: ${refused.length} action(s) refused by policy — see the log above; exiting ${ExitCode.PermissionDenied}`,
+            {
+              refused: refused.map((d) => ({ permission: d.permission, pattern: d.pattern, reason: d.reason })),
+            },
+          )
+          if (!process.exitCode) process.exitCode = ExitCode.PermissionDenied
+        }
+        Unattended.deactivate()
+      }
     })
   }),
 })
@@ -986,6 +1262,11 @@ export async function runMini(input: MiniCommandInput) {
     _: ["mini"],
     message: input.prompt ? [input.prompt] : [],
     command: undefined,
+    goal: undefined,
+    "goal-budget": undefined,
+    goalBudget: undefined,
+    "goal-max-rounds": undefined,
+    goalMaxRounds: undefined,
     continue: input.continue,
     session: input.session,
     fork: input.fork,
@@ -1008,6 +1289,9 @@ export async function runMini(input: MiniCommandInput) {
     "replay-limit": input.replayLimit,
     replayLimit: input.replayLimit,
     auto: false,
+    unattended: false,
+    "unattended-policy": undefined,
+    unattendedPolicy: undefined,
     yolo: false,
     "dangerously-skip-permissions": false,
     dangerouslySkipPermissions: false,

@@ -11,9 +11,9 @@ import { Filesystem } from "@/util/filesystem"
 import type { GlobalEvent } from "@sente-ai/sdk/v2"
 import type { EventSource } from "@sente-ai/tui/context/sdk"
 import { writeHeapSnapshot } from "v8"
-import { ServerAuth } from "@/server/auth"
-import { validateSession } from "../tui/validate-session"
 import { win32InstallCtrlCGuard } from "@sente-ai/tui/terminal-win32"
+import { ExitCode } from "@/cli/exit-code"
+import { randomBytes } from "node:crypto"
 
 declare global {
   const SENTE_WORKER_PATH: string
@@ -71,12 +71,12 @@ export function resolveThreadDirectory(project?: string, envPWD = process.env.PW
 
 export const TuiThreadCommand = cmd({
   command: "$0 [project]",
-  describe: "start opencode tui",
+  describe: "start sente tui",
   builder: (yargs) =>
     withNetworkOptions(yargs)
       .positional("project", {
         type: "string",
-        describe: "path to start opencode in",
+        describe: "path to start sente in",
       })
       .option("model", {
         type: "string",
@@ -120,6 +120,11 @@ export const TuiThreadCommand = cmd({
         hidden: true,
         default: false,
       })
+      .option("remote", {
+        type: "boolean",
+        describe: "allow the authenticated local bridge to access this running TUI",
+        default: false,
+      })
       .option("mini", {
         type: "boolean",
         describe: "start the minimal interactive interface",
@@ -144,7 +149,7 @@ export const TuiThreadCommand = cmd({
   handler: async (args) => {
     if (args.replay === true) {
       UI.error("--replay is not supported; replay is enabled by default")
-      process.exitCode = 1
+      process.exitCode = ExitCode.User
       return
     }
     const noReplay = args.replay === false || args.noReplay === true
@@ -155,7 +160,7 @@ export const TuiThreadCommand = cmd({
       )
       if (network) {
         UI.error(`${network} cannot be used with --mini`)
-        process.exitCode = 1
+        process.exitCode = ExitCode.User
         return
       }
 
@@ -182,7 +187,7 @@ export const TuiThreadCommand = cmd({
     ].find((entry) => entry[1])?.[0]
     if (unsupported) {
       UI.error(`${unsupported} requires --mini`)
-      process.exitCode = 1
+      process.exitCode = ExitCode.User
       return
     }
 
@@ -191,7 +196,7 @@ export const TuiThreadCommand = cmd({
       const { TuiConfig } = await import("@/config/tui")
       if (args.fork && !args.continue && !args.session) {
         UI.error("--fork requires --continue or --session")
-        process.exitCode = 1
+        process.exitCode = ExitCode.User
         return
       }
 
@@ -207,10 +212,14 @@ export const TuiThreadCommand = cmd({
       }
       const cwd = Filesystem.resolve(process.cwd())
 
+      const remotePassword = args.remote ? randomBytes(32).toString("hex") : undefined
       const worker = new Worker(file, {
-        env: Object.fromEntries(
-          Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
-        ),
+        env: {
+          ...Object.fromEntries(
+            Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
+          ),
+          ...(remotePassword ? { SENTE_SERVER_PASSWORD: remotePassword, SENTE_SERVER_USERNAME: "sente" } : {}),
+        },
       })
       const client = Rpc.client<typeof rpc>(worker)
       const reload = () => {
@@ -218,11 +227,13 @@ export const TuiThreadCommand = cmd({
       }
       process.on("SIGUSR2", reload)
 
+      let unregister: (() => Promise<void>) | undefined
       let stopped = false
       const stop = async () => {
         if (stopped) return
         stopped = true
         process.off("SIGUSR2", reload)
+        await unregister?.()
         await withTimeout(client.call("shutdown", undefined), 5000).catch(() => {})
         worker.terminate()
       }
@@ -230,10 +241,16 @@ export const TuiThreadCommand = cmd({
       const prompt = await input(args.prompt)
       const config = await TuiConfig.get()
 
-      const network = resolveNetworkOptionsNoConfig(args)
-      const external = hasArg("--port") || hasArg("--hostname") || network.mdns === true
+      const network = args.remote
+        ? { port: 0, hostname: "127.0.0.1", mdns: false, cors: [] }
+        : resolveNetworkOptionsNoConfig(args)
+      const external = args.remote || hasArg("--port") || hasArg("--hostname") || network.mdns
 
-      const headers = external ? ServerAuth.headers() : undefined
+      const headers = await (async () => {
+        if (!external) return undefined
+        const { ServerAuth } = await import("@/server/auth")
+        return ServerAuth.headers(remotePassword ? { password: remotePassword, username: "sente" } : undefined)
+      })()
 
       const transport = external
         ? {
@@ -249,16 +266,28 @@ export const TuiThreadCommand = cmd({
           }
 
       try {
-        await validateSession({
-          url: transport.url,
-          sessionID: args.session,
-          directory: cwd,
-          fetch: transport.fetch,
-          headers,
-        })
+        if (args.remote && headers) {
+          const { registerRemote } = await import("../tui/remote")
+          unregister = await registerRemote({
+            url: transport.url,
+            directory: cwd,
+            authorization: headers.Authorization,
+          })
+        }
+        if (args.session) {
+          const { validateSession } = await import("../tui/validate-session")
+          await validateSession({
+            url: transport.url,
+            sessionID: args.session,
+            directory: cwd,
+            fetch: transport.fetch,
+            headers,
+          })
+        }
       } catch (error) {
         UI.error(errorMessage(error))
-        process.exitCode = 1
+        process.exitCode = ExitCode.User
+        await stop()
         return
       }
 
@@ -278,6 +307,12 @@ export const TuiThreadCommand = cmd({
               const server = await client.call("snapshot", undefined)
               return [tui, server]
             },
+            async onEnv(env) {
+              await client.call("credentials", { env })
+            },
+            // Runs in the worker so a slow disk cannot delay the first frame. The worker logs
+            // failures and resolves undefined; it never rejects.
+            notice: (async () => await client.call("databaseNotice", undefined))(),
             config,
             pluginHost: createLegacyTuiPluginHost(),
             directory: cwd,
@@ -303,7 +338,7 @@ export const TuiThreadCommand = cmd({
         unguard?.()
       } catch {}
     }
-    process.exit(0)
+    process.exit()
   },
 })
 // scratch

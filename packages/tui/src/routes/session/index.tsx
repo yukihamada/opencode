@@ -3,6 +3,7 @@ import {
   createContext,
   createEffect,
   createMemo,
+  createResource,
   createSignal,
   For,
   Match,
@@ -26,6 +27,7 @@ import { Spinner } from "../../component/spinner"
 import { createSyntaxStyleMemo, generateSubtleSyntax, selectedForeground, useTheme } from "../../context/theme"
 import { BoxRenderable, ScrollBoxRenderable, addDefaultParsers, TextAttributes, RGBA } from "@opentui/core"
 import { Prompt, type PromptRef } from "../../component/prompt"
+// SessionNextActions removed: no next-action suggestions after completion
 import type {
   AssistantMessage,
   Part,
@@ -57,6 +59,7 @@ import { SubagentFooter } from "./subagent-footer.tsx"
 import { filetype } from "../../util/filetype"
 import parsers from "../../parsers-config"
 import { errorMessage } from "../../util/error"
+import { authErrorText, diagnoseHint } from "../../util/teai"
 import { Toast, useToast } from "../../ui/toast"
 import { useKV } from "../../context/kv.tsx"
 import stripAnsi from "strip-ansi"
@@ -81,6 +84,7 @@ import { getRevertDiffFiles } from "../../util/revert-diff"
 import { SENTE_BASE_MODE, useBindings, useCommandShortcut, useOpencodeKeymap } from "../../keymap"
 import { usePathFormatter } from "../../context/path-format"
 import { LocationProvider } from "../../context/location"
+import { SessionNextActions } from "../../component/session-next-actions"
 
 addDefaultParsers(parsers.parsers)
 
@@ -193,13 +197,14 @@ export function Session() {
   const { theme } = useTheme()
   const promptRef = usePromptRef()
   const session = createMemo(() => sync.session.get(route.sessionID))
+  const idle = createMemo(() => (sync.data.session_status[route.sessionID]?.type ?? "idle") === "idle")
   const location = createMemo(() => {
     const current = session()
     return current ? { directory: current.directory, workspaceID: current.workspaceID } : undefined
   })
 
   createEffect(() => {
-    const title = Locale.truncate(session()?.title ?? "", 50)
+    const title = Locale.truncateWords(session()?.title ?? "", 50)
     setEpilogue(sessionEpilogue({ title, sessionID: session()?.id }))
   })
   onCleanup(() => setEpilogue())
@@ -250,6 +255,19 @@ export function Session() {
 
   const lastAssistant = createMemo(() => {
     return messages().findLast((x) => x.role === "assistant")
+  })
+  const lastUser = createMemo(() => messages().findLast((x) => x.role === "user"))
+  const [nextActionsDismissedFor, setNextActionsDismissedFor] = createSignal<string>()
+  const showNextActions = createMemo(() => {
+    const assistant = lastAssistant()
+    const user = lastUser()
+    return (
+      sync.data.session_status[route.sessionID]?.type === "idle" &&
+      !!assistant?.time.completed &&
+      assistant.parentID === user?.id &&
+      !assistant.error &&
+      nextActionsDismissedFor() !== assistant.id
+    )
   })
 
   const dimensions = useTerminalDimensions()
@@ -468,7 +486,7 @@ export function Session() {
       sessionID,
     })
     const status = sync.data.session_status[sessionID]
-    if (status?.type === "retry") void DialogAlert.show(dialog, "Retry Error", status.message)
+    if (status?.type === "retry") void DialogAlert.show(dialog, "Retrying", status.message)
   }
 
   function moveFirstChild() {
@@ -1325,6 +1343,19 @@ export function Session() {
                     </Switch>
                   )}
                 </For>
+                <Show when={showNextActions()}>
+                  <SessionNextActions
+                    onSelect={(input) => {
+                      const current = prompt?.current
+                      prompt?.set({
+                        input: current?.input ? `${current.input}\n${input}` : input,
+                        parts: current?.parts ?? [],
+                      })
+                      prompt?.focus()
+                      setNextActionsDismissedFor(lastAssistant()?.id)
+                    }}
+                  />
+                </Show>
               </scrollbox>
               <box flexShrink={0}>
                 <Show when={permissions().length > 0}>
@@ -1342,6 +1373,7 @@ export function Session() {
                 <Show when={session()?.parentID}>
                   <SubagentFooter />
                 </Show>
+                {/* SessionNextActions removed: no next-action suggestions after completion */}
                 <Show when={visible()}>
                   <pluginRuntime.Slot
                     name="session_prompt"
@@ -1505,6 +1537,14 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
   const { theme } = useTheme()
   const sync = useSync()
   const messages = createMemo(() => sync.data.message[props.message.sessionID] ?? [])
+  // Cause-specific advice; the demo text alone is ambiguous so this asks /auth/me once per error.
+  const [authHint] = createResource(
+    () =>
+      props.message.error
+        ? authErrorText(props.message.error, props.message.providerID, errorMessage(props.message.error))
+        : undefined,
+    (message) => diagnoseHint(message),
+  )
   const model = createMemo(() => Model.name(ctx.providers(), props.message.providerID, props.message.modelID))
 
   const final = createMemo(() => {
@@ -1576,6 +1616,13 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
           borderColor={theme.error}
         >
           <text fg={theme.textMuted}>{errorMessage(props.message.error)}</text>
+          <Show when={authHint()}>
+            {(hint) => (
+              <text fg={theme.text} marginTop={1}>
+                {hint()}
+              </text>
+            )}
+          </Show>
         </box>
       </Show>
       <Switch>
@@ -2335,7 +2382,7 @@ function Task(props: ToolProps) {
           navigate({ type: "session", sessionID: sessionID()! })
         }
         const status = retry()
-        if (status) void DialogAlert.show(dialog, "Retry Error", status.message)
+        if (status) void DialogAlert.show(dialog, "Retrying", status.message)
       }}
     >
       {content()}

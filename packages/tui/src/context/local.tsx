@@ -9,10 +9,23 @@ import { useArgs } from "./args"
 import { useSDK } from "./sdk"
 import { RGBA } from "@opentui/core"
 import { readJson, writeJsonAtomic } from "../util/persistence"
+import {
+  availableFavorite,
+  modelPresets,
+  presetLabels,
+  presetName,
+  updateModelFavorite,
+  type ModelFavorite,
+} from "../util/model-presets"
 import { useTheme } from "./theme"
 import { useToast } from "../ui/toast"
 import { useRoute } from "./route"
 import { usePermission } from "./permission"
+import {
+  creditsRemaining,
+  isPremiumModel,
+  LOW_CREDITS_THRESHOLD,
+} from "../util/credits"
 
 export type LocalTheme = {
   secondary: RGBA
@@ -46,6 +59,21 @@ export function recentModels(
     })
     .slice(0, 10)
     .map((item) => ({ providerID: item.providerID, modelID: item.modelID }))
+}
+
+export function nextRecentModel(
+  current: { providerID: string; modelID: string } | undefined,
+  recent: { providerID: string; modelID: string }[],
+  direction: 1 | -1,
+) {
+  if (!recent.length) return
+  const index = recent.findIndex((item) => item.providerID === current?.providerID && item.modelID === current?.modelID)
+  const next =
+    recent[
+      index === -1 ? (direction === 1 ? 0 : recent.length - 1) : (index + direction + recent.length) % recent.length
+    ]
+  if (next.providerID === current?.providerID && next.modelID === current?.modelID) return
+  return next
 }
 
 export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
@@ -148,17 +176,19 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           providerID: string
           modelID: string
         }[]
-        favorite: {
-          providerID: string
-          modelID: string
-        }[]
+        favorite: ModelFavorite[]
         variant: Record<string, string | undefined>
+        // Two roles can resolve to the same model (the recommended role often lands on a
+        // preset's model), so the selected role is remembered per agent. Without it the
+        // prompt could only show and cycle the first role that owns that model.
+        preset: Record<string, string | undefined>
       }>({
         ready: false,
         model: {},
         recent: [],
         favorite: [],
         variant: {},
+        preset: {},
       })
 
       const filePath = path.join(paths.state, "model.json")
@@ -166,17 +196,44 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         pending: false,
       }
 
+      /// 残高が少ない時に高級モデルへ切り替えたら警告する。
+      ///
+      /// 高級モデルは1ターンで数千〜数万クレジットを消費しうる。残高が尽きると
+      /// 推論が止まる（= Sente が黙る）ので、**選ぶ直前**に気づけるようにしている。
+      /// 残高が不明なときは何も出さない（推測で脅かさない）。
+      async function warnPremiumOnLowCredits(model: { providerID: string; modelID: string }) {
+        const credits = await creditsRemaining(path.join(paths.state, "last-route.json"))
+        if (credits === null) return
+        if (credits >= LOW_CREDITS_THRESHOLD) return
+        const provider = sync.data.provider.find((item) => item.id === model.providerID)
+        const info = provider?.models[model.modelID]
+        if (!isPremiumModel(info?.cost)) return
+        toast.show({
+          variant: "warning",
+          message: `残高が ${credits.toLocaleString()}cr です。このモデルは消費が大きいため、途中で止まる可能性があります。`,
+          duration: 6000,
+        })
+      }
+
+      // Saves are asynchronous and several can overlap (a preset selection writes while an
+      // earlier one is still renaming), so an older snapshot could land last and silently
+      // drop the newer favorite. Chain the writes and always serialize the latest state.
+      let saving: Promise<void> = Promise.resolve()
       function save() {
         if (!modelStore.ready) {
           state.pending = true
           return
         }
         state.pending = false
-        void writeJsonAtomic(filePath, {
-          recent: modelStore.recent,
-          favorite: modelStore.favorite,
-          variant: modelStore.variant,
-        })
+        saving = saving
+          .then(() =>
+            writeJsonAtomic(filePath, {
+              recent: modelStore.recent,
+              favorite: modelStore.favorite,
+              variant: modelStore.variant,
+            }),
+          )
+          .catch(() => undefined)
       }
 
       readJson<unknown>(filePath)
@@ -193,6 +250,16 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           setModelStore("ready", true)
           if (state.pending) save()
         })
+
+      createEffect(() => {
+        if (!modelStore.ready) return
+        const provider = sync.data.provider.find((item) => item.id === "teai")
+        if (!provider) return
+        const next = modelStore.favorite.map((item) => updateModelFavorite(item, provider.models))
+        if (JSON.stringify(next) === JSON.stringify(modelStore.favorite)) return
+        setModelStore("favorite", next)
+        save()
+      })
 
       const fallbackModel = createMemo(() => {
         if (args.model) {
@@ -244,8 +311,54 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         )
       })
 
+      const presets = createMemo(() => {
+        const provider = sync.data.provider.find((item) => item.id === "teai")
+        if (!provider || !modelStore.ready) return []
+        return modelPresets.map((preset) =>
+          updateModelFavorite(
+            modelStore.favorite.find((item) => item.providerID === "teai" && item.presetID === preset.id) ?? {
+              providerID: "teai", modelID: preset.seed, presetID: preset.id,
+            },
+            provider.models,
+          ),
+        )
+      })
+
       return {
         current: currentModel,
+        presets,
+        cyclePreset(direction: 1 | -1) {
+          const items = presets().filter((item) => availableFavorite(item,
+            sync.data.provider.find((provider) => provider.id === item.providerID)?.models[item.modelID]))
+          if (!items.length) return false
+          const active = modelStore.preset[agent.current()?.name ?? ""]
+          const index = items.findIndex((item) => item.presetID === active)
+          const next = index < 0 ? (direction === 1 ? 0 : items.length - 1) : (index + direction + items.length) % items.length
+          return this.selectPreset(items[next].presetID!)
+        },
+        selectPreset(id: string) {
+          const item = presets().find((item) => item.presetID === id)
+          const info = sync.data.provider.find((provider) => provider.id === item?.providerID)?.models[item?.modelID ?? ""]
+          if (!item || !availableFavorite(item, info)) {
+            toast.show({ message: presetLabels().unavailable, variant: "warning", duration: 3000 })
+            return false
+          }
+          const a = agent.current()
+          if (!a || !isModelValid(item)) return false
+          this.set({ providerID: item.providerID, modelID: item.modelID }, { recent: true })
+          setModelStore("preset", a.name, id)
+          setModelStore("favorite", [
+            // Two roles may legitimately resolve to the same model (the recommended role
+            // can land on a preset's model), so only the same role or a plain favorite of
+            // that model is replaced.
+            ...modelStore.favorite.filter((favorite) =>
+              favorite.providerID !== item.providerID ||
+              (favorite.presetID ? favorite.presetID !== id : favorite.modelID !== item.modelID)),
+            item,
+          ])
+          save()
+          return true
+        },
         get ready() {
           return modelStore.ready
         },
@@ -268,27 +381,23 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           const info = provider?.models[value.modelID]
           return {
             provider: provider?.name ?? value.providerID,
-            model: info?.name ?? value.modelID,
+            model: presetName(modelStore.preset[agent.current()?.name ?? ""]) ?? presetName(modelStore.favorite.find((item) => item.providerID === value.providerID && item.modelID === value.modelID)?.presetID) ?? info?.name ?? value.modelID,
             reasoning: info?.capabilities?.reasoning ?? false,
           }
         }),
         cycle(direction: 1 | -1) {
-          const current = currentModel()
-          if (!current) return
-          const recent = modelStore.recent
-          const index = recent.findIndex((x) => x.providerID === current.providerID && x.modelID === current.modelID)
-          if (index === -1) return
-          let next = index + direction
-          if (next < 0) next = recent.length - 1
-          if (next >= recent.length) next = 0
-          const val = recent[next]
-          if (!val) return
+          const val = nextRecentModel(currentModel(), modelStore.recent.filter(isModelValid), direction)
+          if (!val) return false
           const a = agent.current()
-          if (!a) return
+          if (!a) return false
           setModelStore("model", a.name, { ...val })
+          setModelStore("preset", a.name, undefined)
+          toast.show({ message: `Model: ${this.parsed().model}`, variant: "info", duration: 3000 })
+          void warnPremiumOnLowCredits(val)
+          return true
         },
         cycleFavorite(direction: 1 | -1) {
-          const favorites = modelStore.favorite.filter((item) => isModelValid(item))
+          const favorites = modelStore.favorite.filter((item) => availableFavorite(item, sync.data.provider.find((provider) => provider.id === item.providerID)?.models[item.modelID]))
           if (!favorites.length) {
             toast.show({
               variant: "info",
@@ -313,7 +422,8 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           if (!next) return
           const a = agent.current()
           if (!a) return
-          setModelStore("model", a.name, { ...next })
+          setModelStore("model", a.name, { providerID: next.providerID, modelID: next.modelID })
+          setModelStore("preset", a.name, undefined)
           setModelStore("recent", recentModels(next, modelStore.recent))
           save()
         },
@@ -330,10 +440,12 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
             const a = agent.current()
             if (!a) return
             setModelStore("model", a.name, model)
+            setModelStore("preset", a.name, undefined)
             if (options?.recent) {
               setModelStore("recent", recentModels(model, modelStore.recent))
               save()
             }
+            void warnPremiumOnLowCredits(model)
           })
         },
         toggleFavorite(model: { providerID: string; modelID: string }) {
@@ -354,7 +466,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
               : [model, ...modelStore.favorite]
             setModelStore(
               "favorite",
-              next.map((x) => ({ providerID: x.providerID, modelID: x.modelID })),
+              next,
             )
             save()
           })

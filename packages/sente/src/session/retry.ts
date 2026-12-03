@@ -4,6 +4,9 @@ import { Cause, Clock, Duration, Effect, Schedule } from "effect"
 import { MessageV2 } from "./message-v2"
 import { iife } from "@/util/iife"
 import { isRecord } from "@/util/record"
+import { ProviderQuota } from "@/provider/quota"
+import { SessionModelFallback } from "./model-fallback"
+import { SessionNetwork } from "./network"
 
 export type Err = ReturnType<NamedError["toObject"]>
 
@@ -38,6 +41,12 @@ const RETRYABLE_MESSAGE_PATTERNS = [
   /^timeout$|\b(?:request|response|connection|network|stream|read) (?:timeout|timed out|time out)\b/i,
   /try your request again|retry your request|resource exhausted|resource_exhausted/i,
   /\btry again (?:later|in\b)|\b(?:currently|temporarily) at capacity\b/i,
+  // teai のストリームが途中で失敗したときの文面。以前はどのパターンにも当たらず、
+  // 再送すれば成功する一時障害なのに「再試行しないエラー」として打ち切られていた。
+  // サーバ側が実際の理由を埋め込むので、その中身に上のパターンが含まれる場合も
+  // ここで拾える(例: "Generation did not complete: API error (503): ...")。
+  /generation did not complete|generation_failed|generation_capacity_full/i,
+  /concurrent generation limit/i,
 ]
 
 function cap(ms: number) {
@@ -50,31 +59,37 @@ export function delay(attempt: number, error?: SessionV1.APIError, random = Math
     if (headers) {
       const retryAfterMs = headers["retry-after-ms"]
       if (retryAfterMs) {
-        const parsedMs = Number.parseFloat(retryAfterMs)
-        if (!Number.isNaN(parsedMs)) {
-          return cap(parsedMs)
+        const parsedMs = retryHint(retryAfterMs)
+        if (parsedMs !== undefined) {
+          return cap(Math.ceil(parsedMs))
         }
       }
 
       const retryAfter = headers["retry-after"]
       if (retryAfter) {
-        const parsedSeconds = Number.parseFloat(retryAfter)
-        if (!Number.isNaN(parsedSeconds)) {
+        const parsedSeconds = retryHint(retryAfter)
+        if (parsedSeconds !== undefined) {
           // convert seconds to milliseconds
           return cap(Math.ceil(parsedSeconds * 1000))
         }
-        // Try parsing as HTTP date format
-        const parsed = Date.parse(retryAfter) - Date.now()
-        if (!Number.isNaN(parsed) && parsed > 0) {
-          return cap(Math.ceil(parsed))
+        // HTTP dates start with a weekday; Date.parse also accepts invalid hints such as "-9999".
+        if (/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)/i.test(retryAfter.trim())) {
+          const parsed = Date.parse(retryAfter) - Date.now()
+          if (Number.isFinite(parsed) && parsed > 0) {
+            return cap(Math.ceil(parsed))
+          }
         }
       }
-
-      return cap(exponential(attempt, random))
     }
   }
 
   return cap(Math.min(exponential(attempt, random), RETRY_MAX_DELAY_NO_HEADERS))
+}
+
+function retryHint(value: string) {
+  if (!/^\d+(?:\.\d+)?$/.test(value.trim())) return undefined
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : undefined
 }
 
 function exponential(attempt: number, random: number) {
@@ -85,8 +100,17 @@ function exponential(attempt: number, random: number) {
 export function retryable(error: Err, provider: string) {
   // context overflow errors should not be retried
   if (SessionV1.ContextOverflowError.isInstance(error)) return undefined
+  // 上流アカウント遮断(残高切れ・鍵失効)は数分〜数時間直らない。同じモデルへ再送せず、
+  // 呼び出し側(SessionPrompt)の別モデル切替に任せる。
+  if (SessionModelFallback.blocked(error as SessionV1.Assistant["error"])) return undefined
   if (SessionV1.APIError.isInstance(error)) {
     const status = error.data.statusCode
+    // 402(上限到達/残高不足)は同じ窓の中では再送しても必ず 402。本文の数値
+    // (例: "500 of 100 credits")が 5xx パターンに誤マッチして再送連打しないよう、先に止める。
+    if (
+      ProviderQuota.detect({ statusCode: status, responseBody: error.data.responseBody, message: error.data.message })
+    )
+      return undefined
     // 5xx errors are transient server failures and should always be retried,
     // even when the provider SDK doesn't explicitly mark them as retryable.
     if (
@@ -180,28 +204,97 @@ function parseJSON(value: unknown) {
   })
 }
 
+/** Requests sent after waiting out an outage, per run. Bounds the cost when the network keeps flapping mid-answer. */
+export const RETRY_MAX_OFFLINE_RESENDS = 30
+
 export function policy(opts: {
   provider: string
   parse: (error: unknown) => Err
   set: (input: { attempt: number; message: string; action?: Retryable["action"]; next: number }) => Effect.Effect<void>
+  /** Model endpoint; used when the error does not say which URL failed. */
+  url?: string
+  /** Session the request belongs to: one outage is measured across reruns of the turn. */
+  session?: string
+  /** Overrides for tests. `probe` answers "is the network up?" for an endpoint (default: it or any anchor answers). */
+  probe?: (target: string) => Promise<boolean>
+  offlineWaitMs?: number
+  probeIntervalMs?: number
 }) {
+  const probe = (target: string, dns: boolean) =>
+    opts.probe ? opts.probe(target) : SessionNetwork.online(target, undefined, SessionNetwork.anchors(process.env, dns))
+  const interval = opts.probeIntervalMs ?? SessionNetwork.PROBE_INTERVAL_MS
   return Schedule.fromStepWithMetadata(
-    Effect.succeed((meta: Schedule.InputMetadata<unknown>) => {
-      const error = opts.parse(meta.input)
-      const retry = retryable(error, opts.provider)
-      if (!retry) return Cause.done(meta.attempt)
-      if (meta.attempt > RETRY_MAX_RETRIES) return Cause.done(meta.attempt)
-      return Effect.gen(function* () {
-        const wait = delay(meta.attempt, SessionV1.APIError.isInstance(error) ? error : undefined)
-        const now = yield* Clock.currentTimeMillis
-        yield* opts.set({
-          attempt: meta.attempt,
-          message: retry.message,
-          action: retry.action,
-          next: now + wait,
+    Effect.sync(() => {
+      // Per run of the request: tries that count against RETRY_MAX_RETRIES, and requests resent
+      // after an outage. Waiting for the network does not use up tries.
+      let tries = 0
+      let localResends = 0
+      const resends = (now: number) => (opts.session ? SessionNetwork.resendCount(opts.session, now) : localResends)
+      const resent = (now: number) => (opts.session ? SessionNetwork.resent(opts.session, now) : ++localResends)
+      // Outage start when no session key is given (the session map covers reruns otherwise).
+      let localSince: number | undefined
+      const outageStart = (now: number) =>
+        opts.session ? SessionNetwork.outageStart(opts.session, now) : (localSince ??= now)
+      const outageEnd = () => {
+        localSince = undefined
+        SessionNetwork.outageEnd(opts.session)
+      }
+      return (meta: Schedule.InputMetadata<unknown>) => {
+        const error = opts.parse(meta.input)
+        const retry = retryable(error, opts.provider)
+        const limit = opts.offlineWaitMs ?? SessionNetwork.maxWaitMs()
+        const data = isRecord(error.data) ? error.data : {}
+        const failed = isRecord(data.metadata) && typeof data.metadata.url === "string" ? data.metadata.url : undefined
+        const where = { url: failed || opts.url, message: typeof data.message === "string" ? data.message : undefined }
+        const target = SessionNetwork.probeHost(where)
+        const dns = SessionNetwork.dnsFailure(error)
+        const lost =
+          limit > 0 &&
+          resends(Date.now()) < RETRY_MAX_OFFLINE_RESENDS &&
+          SessionNetwork.offline(error) &&
+          SessionNetwork.waitable(where)
+        if (!retry && !lost) return Cause.done(meta.attempt)
+        return Effect.gen(function* () {
+          if (lost) {
+            // Wait only when nothing answers, not the endpoint nor the independent anchors. If the
+            // network is up, this endpoint itself is down or misconfigured: an ordinary failure with
+            // the ordinary budget, so it ends instead of waiting.
+            if (!(yield* Effect.promise(() => probe(target, dns)))) {
+              const start = yield* Clock.currentTimeMillis
+              const since = outageStart(start)
+              if (start - since < limit) {
+                yield* opts.set({ attempt: tries + 1, message: SessionNetwork.waitingNote(), next: start })
+                while (true) {
+                  yield* Effect.sleep(Duration.millis(interval))
+                  if (yield* Effect.promise(() => probe(target, dns))) {
+                    outageEnd()
+                    break
+                  }
+                  const now = yield* Clock.currentTimeMillis
+                  outageStart(now)
+                  if (now - since >= limit) break
+                }
+                resent(Date.now()) // same clock as the resends() check above
+                return [meta.attempt, Duration.zero] as [number, Duration.Duration]
+              }
+            } else {
+              outageEnd()
+            }
+          }
+          if (!retry) return yield* Cause.done(meta.attempt)
+          tries++
+          if (tries > RETRY_MAX_RETRIES) return yield* Cause.done(meta.attempt)
+          const wait = delay(tries, SessionV1.APIError.isInstance(error) ? error : undefined)
+          const now = yield* Clock.currentTimeMillis
+          yield* opts.set({
+            attempt: tries,
+            message: SessionNetwork.noResponse(error) ? SessionNetwork.unstableNote() : retry.message,
+            action: retry.action,
+            next: now + wait,
+          })
+          return [meta.attempt, Duration.millis(wait)] as [number, Duration.Duration]
         })
-        return [meta.attempt, Duration.millis(wait)] as [number, Duration.Duration]
-      })
+      }
     }),
   )
 }

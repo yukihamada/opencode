@@ -430,13 +430,16 @@ describe("session.compaction.isOverflow", () => {
 
   it.live(
     "returns false when input/output are within input caps",
-    provideTmpdirInstance(() =>
-      Effect.gen(function* () {
-        const compact = yield* SessionCompaction.Service
-        const model = createModel({ context: 400_000, input: 272_000, output: 128_000 })
-        const tokens = { input: 200_000, output: 20_000, reasoning: 0, cache: { read: 10_000, write: 0 } }
-        expect(yield* compact.isOverflow({ tokens, model })).toBe(false)
-      }),
+    provideTmpdirInstance(
+      () =>
+        Effect.gen(function* () {
+          const compact = yield* SessionCompaction.Service
+          const model = createModel({ context: 400_000, input: 272_000, output: 128_000 })
+          const tokens = { input: 200_000, output: 20_000, reasoning: 0, cache: { read: 10_000, write: 0 } }
+          expect(yield* compact.isOverflow({ tokens, model })).toBe(false)
+        }),
+      // 230k is inside the 272k input cap; standard mode keeps the 256k ceiling (saver would compact).
+      { config: { compaction: { mode: "standard" } } },
     ),
   )
 
@@ -623,7 +626,131 @@ describe("session.compaction.create", () => {
   )
 })
 
+const prunedBashOutput = (dir: string) =>
+  Effect.gen(function* () {
+    const compact = yield* SessionCompaction.Service
+    const ssn = yield* SessionNs.Service
+    const info = yield* ssn.create({})
+    const a = yield* ssn.updateMessage({
+      id: MessageID.ascending(),
+      role: "user",
+      sessionID: info.id,
+      agent: "build",
+      model: ref,
+      time: { created: Date.now() },
+    })
+    yield* ssn.updatePart({
+      id: PartID.ascending(),
+      messageID: a.id,
+      sessionID: info.id,
+      type: "text",
+      text: "first",
+    })
+    const b: SessionV1.Assistant = {
+      id: MessageID.ascending(),
+      role: "assistant",
+      sessionID: info.id,
+      mode: "build",
+      agent: "build",
+      path: { cwd: dir, root: dir },
+      cost: 0,
+      tokens: {
+        output: 0,
+        input: 0,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      modelID: ref.modelID,
+      providerID: ref.providerID,
+      parentID: a.id,
+      time: { created: Date.now() },
+      finish: "end_turn",
+    }
+    yield* ssn.updateMessage(b)
+    yield* ssn.updatePart({
+      id: PartID.ascending(),
+      messageID: b.id,
+      sessionID: info.id,
+      type: "tool",
+      callID: crypto.randomUUID(),
+      tool: "bash",
+      state: {
+        status: "completed",
+        input: {},
+        output: "x".repeat(200_000),
+        title: "done",
+        metadata: {},
+        time: { start: Date.now(), end: Date.now() },
+      },
+    })
+    for (const text of ["second", "third"]) {
+      const msg = yield* ssn.updateMessage({
+        id: MessageID.ascending(),
+        role: "user",
+        sessionID: info.id,
+        agent: "build",
+        model: ref,
+        time: { created: Date.now() },
+      })
+      yield* ssn.updatePart({
+        id: PartID.ascending(),
+        messageID: msg.id,
+        sessionID: info.id,
+        type: "text",
+        text,
+      })
+    }
+
+    yield* compact.prune({ sessionID: info.id })
+    const part = (yield* ssn.messages({ sessionID: info.id }))
+      .flatMap((msg) => msg.parts)
+      .find((part) => part.type === "tool")
+    return part?.type === "tool" && part.state.status === "completed" ? part.state.time.compacted : "missing"
+  })
+
 describe("session.compaction.prune", () => {
+  // 節約モードは古いツール出力の整理を既定で ON にする。明示の compaction.prune が優先。
+  it.live(
+    "saver mode prunes old tool output without compaction.prune",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          expect(yield* prunedBashOutput(dir)).toBeNumber()
+        }),
+      { config: { compaction: { mode: "saver" } } },
+    ),
+  )
+
+  it.live(
+    "saver is the default, so old tool output is pruned without any config",
+    provideTmpdirInstance((dir) =>
+      Effect.gen(function* () {
+        expect(yield* prunedBashOutput(dir)).toBeNumber()
+      }),
+    ),
+  )
+
+  it.live(
+    "standard mode does not prune",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          expect(yield* prunedBashOutput(dir)).toBeUndefined()
+        }),
+      { config: { compaction: { mode: "standard" } } },
+    ),
+  )
+
+  it.live(
+    "explicit compaction.prune: false beats saver mode",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          expect(yield* prunedBashOutput(dir)).toBeUndefined()
+        }),
+      { config: { compaction: { mode: "saver", prune: false } } },
+    ),
+  )
   it.live(
     "compacts old completed tool output",
     provideTmpdirInstance(
@@ -879,10 +1006,19 @@ describe("session.compaction.process", () => {
   itCompaction.instance(
     "marks summary message as errored on compact result",
     Effect.gen(function* () {
+      const events = yield* EventV2Bridge.Service
       const ssn = yield* SessionNs.Service
       const session = yield* ssn.create({})
       const msg = yield* createUserMessage(session.id, "hello")
       const msgs = yield* ssn.messages({ sessionID: session.id })
+      const errors: string[] = []
+      const unsub = yield* events.listen((evt) => {
+        if (evt.type !== SessionNs.Event.Error.type) return Effect.void
+        const data = evt.data as { sessionID?: string; error?: unknown }
+        if (data.sessionID === session.id) errors.push(JSON.stringify(data.error))
+        return Effect.void
+      })
+      yield* Effect.addFinalizer(() => unsub)
 
       const result = yield* SessionCompaction.use.process({
         parentID: msg.id,
@@ -901,6 +1037,9 @@ describe("session.compaction.process", () => {
         expect(summary.info.finish).toBe("error")
         expect(JSON.stringify(summary.info.error)).toContain("Session too large to compact")
       }
+      // 圧縮できなかった時は、利用者にエラーとして知らせる(完了通知にしない)
+      expect(errors).toHaveLength(1)
+      expect(errors[0]).toContain("Session too large to compact")
     }).pipe(withCompaction({ result: "compact" })),
   )
 
