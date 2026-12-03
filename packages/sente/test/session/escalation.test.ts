@@ -254,6 +254,8 @@ describe("evaluate", () => {
       "PermissionRejectedError: The user rejected permission to use this specific tool call.",
       "PermissionDeniedError: rule prevents this",
       "PermissionCorrectedError: no",
+      // PermissionV1.DeniedError stores only its message text, which has no error tag.
+      'The user has specified a rule which prevents you from using this specific tool call: read "/x" is denied by the rule [{"permission":"read","pattern":"/x","action":"deny"}]. Do not retry it.',
     ]) {
       const part = toolPart({
         messageID: MessageID.make("msg_a"),
