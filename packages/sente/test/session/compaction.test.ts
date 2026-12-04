@@ -1074,6 +1074,48 @@ describe("session.compaction.process", () => {
     }),
   )
 
+  it.instance(
+    "tells a non-interactive run not to stop and ask for clarification",
+    Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const session = yield* ssn.create({})
+      const msg = yield* createUserMessage(session.id, "hello")
+      const msgs = yield* ssn.messages({ sessionID: session.id })
+
+      const prev = process.env.SENTE_NONINTERACTIVE
+      process.env.SENTE_NONINTERACTIVE = "1"
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          if (prev === undefined) delete process.env.SENTE_NONINTERACTIVE
+          else process.env.SENTE_NONINTERACTIVE = prev
+        }),
+      )
+
+      const result = yield* SessionCompaction.use.process({
+        parentID: msg.id,
+        messages: msgs,
+        sessionID: session.id,
+        auto: true,
+      })
+
+      const all = yield* ssn.messages({ sessionID: session.id })
+      const last = all.at(-1)
+
+      expect(result).toBe("continue")
+      expect(last?.info.role).toBe("user")
+      expect(last?.parts[0]).toMatchObject({
+        type: "text",
+        synthetic: true,
+        metadata: { compaction_continue: true },
+      })
+      if (last?.parts[0]?.type === "text") {
+        expect(last.parts[0].text).toContain("Continue if you have next steps")
+        expect(last.parts[0].text).toContain("do not stop to ask for clarification")
+        expect(last.parts[0].text).not.toContain("stop and ask for clarification if you are unsure how to proceed")
+      }
+    }),
+  )
+
   itCompaction.instance(
     "persists tail_start_id for retained recent turns",
     Effect.gen(function* () {

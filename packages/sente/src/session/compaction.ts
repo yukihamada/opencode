@@ -548,7 +548,9 @@ const layer = Layer.effect(
               (input.overflow
                 ? "The previous request exceeded the provider's size limit due to large media attachments. The conversation was compacted and media files were removed from context. If the user was asking about attached images or files, explain that the attachments were too large to process and suggest they try again with smaller or fewer files.\n\n"
                 : "") +
-              "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed."
+              (process.env.SENTE_NONINTERACTIVE === "1"
+                ? "Continue if you have next steps. If you are unsure, do not stop to ask for clarification: nobody is watching this non-interactive run. Report what is blocked and finish, or continue with any independent work you can complete."
+                : "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.")
             yield* session.updatePart({
               id: PartID.ascending(),
               messageID: continueMsg.id,
