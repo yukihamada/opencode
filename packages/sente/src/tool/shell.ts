@@ -320,7 +320,11 @@ function withSenteBin(env: NodeJS.ProcessEnv) {
   return { ...env, [key]: current ? `${current}${path.delimiter}${Global.Path.bin}` : Global.Path.bin }
 }
 
-function cmd(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv, sandbox?: string[]) {
+function cmd(shell: string, input: string, cwd: string, env: NodeJS.ProcessEnv, sandbox?: string[]) {
+  // Models write bash-style commands. zsh aborts the whole command when an unquoted glob matches
+  // nothing (`grep -rn X packages --include=*.ts` -> "zsh: no matches found: --include=*.ts",
+  // runs/20261206/sente.jsonl t=324,471,831); bash passes such words through unchanged.
+  const command = Shell.name(shell) === "zsh" ? `setopt no_nomatch\n${input}` : input
   if (sandbox) {
     const confined = ShellSandbox.command(shell, command, sandbox)
     return ChildProcess.make(confined.file, confined.args, { cwd, env, stdin: "ignore", detached: true })
