@@ -180,14 +180,24 @@ const createToolContext = Effect.fn("Cli.debug.agent.createToolContext")(functio
     messages: [],
     metadata: () => Effect.void,
     ask(req: Omit<PermissionV1.Request, "id" | "sessionID" | "tool">) {
-      return Effect.sync(() => {
-        for (const pattern of req.patterns) {
-          const rule = Permission.evaluate(req.permission, pattern, ruleset)
-          if (rule.action === "deny") {
-            throw new PermissionV1.DeniedError({ ruleset })
-          }
-        }
-      })
+      return Effect.sync(() => checkDebugPermission(req, ruleset))
     },
   }
 })
+
+/**
+ * Enforce the debug agent's ruleset for one request. A denial must name only the denied target
+ * and the deciding rule: passing the whole ruleset selects the verbose `DeniedError` message,
+ * which dumps every rule and costs thousands of tokens per denial (see permission/index.ts).
+ */
+export function checkDebugPermission(
+  req: Omit<PermissionV1.Request, "id" | "sessionID" | "tool">,
+  ruleset: PermissionV1.Rule[],
+) {
+  for (const pattern of req.patterns) {
+    const rule = Permission.evaluate(req.permission, pattern, ruleset)
+    if (rule.action === "deny") {
+      throw new PermissionV1.DeniedError({ ruleset: [rule], permission: req.permission, pattern })
+    }
+  }
+}
