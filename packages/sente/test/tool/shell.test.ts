@@ -216,6 +216,25 @@ describe("tool.shell", () => {
       }),
     )
 
+  // zsh aborted bash-style commands whose unquoted glob matched nothing, e.g. `--include=*.ts`
+  // (runs/20261206/sente.jsonl t=324,471,831 and runs/20261204 line 50). bash passes them through.
+  const zsh = process.platform === "win32" ? undefined : Bun.which("zsh")
+  if (zsh)
+    it.live("passes unmatched globs through like bash [zsh]", () =>
+      withShell(
+        { label: "zsh", shell: zsh },
+        runIn(
+          projectRoot,
+          Effect.gen(function* () {
+            const result = yield* run({ command: "echo grep -rn X --include=*.sente-nomatch-probe" })
+            expect(result.metadata.exit).toBe(0)
+            expect(result.output).toContain("--include=*.sente-nomatch-probe")
+            expect(result.output).not.toContain("no matches found")
+          }),
+        ),
+      ),
+    )
+
   it.live("falls back from terminal-only configured shell", () =>
     Effect.gen(function* () {
       const tmp = yield* tmpdirScoped({ config: { shell: "fish" } })
