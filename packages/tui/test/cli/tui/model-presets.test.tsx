@@ -279,7 +279,8 @@ test.each([80, 140])("selects by click and slash in the real prompt at %i column
     prompt.focus()
     await wait(() => app.renderer.currentFocusedEditor instanceof TextareaRenderable)
     const draft = { input: "入力中の文章を保持する draft", parts: [] }
-    prompt.set(draft)
+    // The presets row is shown only while the prompt is empty, so the prompt stays quiet
+    // once you start typing. An empty prompt renders every role and a click selects it.
     await app.renderOnce()
     for (const preset of modelPresets) {
       expect(app.captureCharFrame()).toContain(presetName(preset.id)!)
@@ -288,10 +289,15 @@ test.each([80, 140])("selects by click and slash in the real prompt at %i column
     if (!button) throw new Error("coding button not rendered")
     await app.mockMouse.click(button.x + 1, button.y)
     await wait(() => ctx.local.model.current()?.modelID === next.id)
-    expect(prompt.current).toEqual(draft)
     expect(prompt.focused).toBe(true)
     await app.renderOnce()
     expect(app.captureCharFrame()).toContain(`● ${presetName("coding")}`)
+    prompt.set(draft)
+    await app.renderOnce()
+    expect(app.renderer.root.findDescendantById("model-preset-coding")).toBeUndefined()
+    prompt.reset()
+    await app.renderOnce()
+    expect(app.renderer.root.findDescendantById("model-preset-coding")).toBeDefined()
 
     // Type through the real autocomplete path: no model prompt is submitted.
     for (const command of ["/2", "/coding", "/コツコツ開発"]) {
@@ -393,13 +399,11 @@ test.each([80, 140])("selects by click and slash in the real prompt at %i column
     await wait(() => app.renderer.currentFocusedEditor instanceof TextareaRenderable)
 
     ctx.local.model.set({ providerID: "teai", modelID: seed.id })
-    prompt.set(draft)
     setDisabled(true)
     await app.renderOnce()
     const blocked = app.renderer.root.findDescendantById("model-preset-coding")!
     await app.mockMouse.click(blocked.x + 1, blocked.y)
     expect(ctx.local.model.current()?.modelID).toBe(seed.id)
-    expect(prompt.current).toEqual(draft)
     setDisabled(false)
 
     ctx.sync.set("provider", 0, "models", next.id, "cost", "output", 2)
@@ -410,12 +414,11 @@ test.each([80, 140])("selects by click and slash in the real prompt at %i column
     app.mockInput.pressArrow("right")
     await wait(() => ctx.local.model.current()?.modelID === next.id)
     ctx.local.model.set({ providerID: "teai", modelID: seed.id })
-    prompt.set(draft)
+    prompt.reset()
     await app.renderOnce()
     const repriced = app.renderer.root.findDescendantById("model-preset-coding")!
     await app.mockMouse.click(repriced.x + 1, repriced.y)
     expect(ctx.local.model.current()?.modelID).toBe(next.id)
-    expect(prompt.current).toEqual(draft)
     ctx.local.model.set({ providerID: "teai", modelID: seed.id })
     prompt.reset()
     await app.mockInput.typeText("/2")
