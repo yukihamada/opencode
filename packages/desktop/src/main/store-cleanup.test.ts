@@ -33,7 +33,7 @@ describe("store cleanup", () => {
     const result = await cleanupStoreFiles(root, now.getTime())
 
     expect(result.deleted.sort()).toEqual(["opencode.draft.empty.dat", "opencode.workspace.empty.dat"])
-    expect((await readdir(root)).sort()).toEqual(["sente.global.dat", "opencode.workspace.empty.dat.json"])
+    expect((await readdir(root)).sort()).toEqual(["opencode.workspace.empty.dat.json", "sente.global.dat"])
   })
 
   test("removes stale drafts by age without removing non-empty workspace stores", async () => {
