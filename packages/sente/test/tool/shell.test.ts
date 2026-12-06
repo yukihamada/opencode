@@ -382,6 +382,53 @@ describe("tool.shell permissions", () => {
     ),
   )
 
+  // `cat /etc/x` asks for external_directory, but `head /etc/x` used to slip through because
+  // head/tail/wc/sed were missing from the FILES set (runs/20261203/sente.jsonl t=9 denied vs t=13
+  // head succeeded). Models then hunted for the bypass. Every common file reader must prompt alike.
+  if (process.platform !== "win32")
+    each("asks for external_directory permission for file readers other than cat", () =>
+      runIn(
+        projectRoot,
+        Effect.gen(function* () {
+          const err = new Error("stop after permission")
+          const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+          expect(
+            yield* fail(
+              {
+                command: "head /etc/hostname",
+              },
+              capture(requests, err),
+            ),
+          ).toMatchObject({ message: err.message })
+          const extDirReq = requests.find((r) => r.permission === "external_directory")
+          expect(extDirReq).toBeDefined()
+          expect(extDirReq!.patterns).toContain("/etc/*")
+        }),
+      ),
+    )
+
+  // With sed in FILES, its script must not be read as a path: `sed '/foo/d' notes.txt` would
+  // otherwise resolve `/foo/d` and ask for `/foo/*`, a directory the command never touches.
+  if (process.platform !== "win32")
+    each("does not treat sed scripts as external paths", () =>
+      runIn(
+        projectRoot,
+        Effect.gen(function* () {
+          const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+          yield* run({ command: "sed '/sente-nowhere/d' missing.txt" }, capture(requests))
+          yield* run({ command: "sed -n -e '/sente-a/,/sente-b/p' missing.txt" }, capture(requests))
+          yield* run({ command: "sed --expression='/sente-c/d' missing.txt" }, capture(requests))
+          expect(requests.filter((r) => r.permission === "external_directory")).toEqual([])
+          // The file operand still counts.
+          const err = new Error("stop after permission")
+          expect(yield* fail({ command: "sed -n 1p /etc/hosts" }, capture(requests, err))).toMatchObject({
+            message: err.message,
+          })
+          expect(requests.find((r) => r.permission === "external_directory")?.patterns).toContain("/etc/*")
+        }),
+      ),
+    )
+
   each("does not ask for external_directory when cd targets a missing path", () =>
     runIn(
       projectRoot,

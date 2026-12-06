@@ -39,6 +39,13 @@ const FILES = new Set([
   "chmod",
   "chown",
   "cat",
+  // Other common file readers. Without these, `cat /etc/x` prompted for external_directory but
+  // `head /etc/x` slipped through, so models learned to route around the check
+  // (runs/20261203/sente.jsonl t=9 denied vs t=13 head succeeded).
+  "head",
+  "tail",
+  "sed",
+  "wc",
   // Leave PowerShell aliases out for now. Common ones like cat/cp/mv/rm/mkdir
   // already hit the entries above, and alias normalization should happen in one
   // place later so we do not risk double-prompting.
@@ -189,6 +196,7 @@ function prefix(text: string) {
 }
 
 function pathArgs(list: Part[], ps: boolean, cmd = false) {
+  if (!ps && list[0]?.text === "sed") return sedFiles(list.slice(1).map((item) => item.text))
   if (!ps) {
     return list
       .slice(1)
@@ -218,6 +226,39 @@ function pathArgs(list: Part[], ps: boolean, cmd = false) {
     out.push(item.text)
   }
   return out
+}
+
+// sed's script is not a path: `sed '/foo/d' file` would otherwise ask for `/foo/*`. The script is
+// the value of -e/--expression, or the first operand when no -e/-f is given. -f names a real file.
+function sedFiles(args: string[]) {
+  const files: string[] = []
+  let script = true
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (arg === "-e" || arg === "--expression") {
+      script = false
+      i++
+      continue
+    }
+    if (arg === "-f" || arg === "--file") {
+      script = false
+      if (args[i + 1] !== undefined) files.push(args[i + 1])
+      i++
+      continue
+    }
+    if (arg.startsWith("--expression=") || /^-[a-zA-Z]*e./.test(arg)) {
+      script = false
+      continue
+    }
+    if (arg.startsWith("--file=")) {
+      script = false
+      files.push(arg.slice("--file=".length))
+      continue
+    }
+    if (arg.startsWith("-")) continue
+    files.push(arg)
+  }
+  return script ? files.slice(1) : files
 }
 
 function preview(text: string) {
