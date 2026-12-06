@@ -33,7 +33,7 @@ export function ModelPresets(props: { disabled?: boolean; typing: boolean; onSel
   }))
 
   return (
-    <Show when={local.model.presets().length > 0}>
+    <Show when={local.model.presets().length > 0 && !typing()}>
       <box flexDirection="row" flexWrap="wrap" gap={1} paddingTop={1}>
         <For each={local.model.presets()}>
           {(item, index) => {
