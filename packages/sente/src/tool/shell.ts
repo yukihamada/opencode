@@ -39,6 +39,13 @@ const FILES = new Set([
   "chmod",
   "chown",
   "cat",
+  // Other common file readers. Without these, `cat /etc/x` prompted for external_directory but
+  // `head /etc/x` slipped through, so models learned to route around the check
+  // (runs/20261203/sente.jsonl t=9 denied vs t=13 head succeeded).
+  "head",
+  "tail",
+  "sed",
+  "wc",
   // Leave PowerShell aliases out for now. Common ones like cat/cp/mv/rm/mkdir
   // already hit the entries above, and alias normalization should happen in one
   // place later so we do not risk double-prompting.

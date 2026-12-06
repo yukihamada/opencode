@@ -382,6 +382,31 @@ describe("tool.shell permissions", () => {
     ),
   )
 
+  // `cat /etc/x` asks for external_directory, but `head /etc/x` used to slip through because
+  // head/tail/wc/sed were missing from the FILES set (runs/20261203/sente.jsonl t=9 denied vs t=13
+  // head succeeded). Models then hunted for the bypass. Every common file reader must prompt alike.
+  if (process.platform !== "win32")
+    each("asks for external_directory permission for file readers other than cat", () =>
+      runIn(
+        projectRoot,
+        Effect.gen(function* () {
+          const err = new Error("stop after permission")
+          const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+          expect(
+            yield* fail(
+              {
+                command: "head /etc/hostname",
+              },
+              capture(requests, err),
+            ),
+          ).toMatchObject({ message: err.message })
+          const extDirReq = requests.find((r) => r.permission === "external_directory")
+          expect(extDirReq).toBeDefined()
+          expect(extDirReq!.patterns).toContain("/etc/*")
+        }),
+      ),
+    )
+
   each("does not ask for external_directory when cd targets a missing path", () =>
     runIn(
       projectRoot,
