@@ -1,6 +1,5 @@
 import yargs from "yargs"
 import { hideBin } from "yargs/helpers"
-
 import { UI } from "./cli/ui"
 import { InstallationDev, InstallationVersion } from "@sente-ai/core/installation/version"
 import { FormatError } from "./cli/error"
@@ -13,58 +12,6 @@ const args = hideBin(process.argv)
 // 対話画面だけで起動する時は、他のコマンド(run/serve 等)のモジュールを画面側で読み込まない。
 // 画面側の実行環境にサーバー一式の読み込みが二重に乗るのを避ける(サーバーは worker 側で読み込む)。
 const commands = await CliCommands.load(args)
-
-function lazyCommand(
-  command: string,
-  describe: string | false | undefined,
-  load: () => Promise<CommandModule>,
-  aliases?: string[],
-): CommandModule {
-  return {
-    command,
-    describe,
-    aliases,
-    builder: async (yargs: Argv) => {
-      const definition = await load()
-      if (typeof definition.builder !== "function") return yargs
-      return definition.builder(yargs)
-    },
-    handler: async (args) => {
-      const definition = await load()
-      await definition.handler?.(args as never)
-    },
-  }
-}
-
-const commands = [
-  lazyCommand("acp", "start ACP (Agent Client Protocol) server", async () => (await import("./cli/cmd/acp")).AcpCommand as CommandModule),
-  lazyCommand("mcp", "manage MCP (Model Context Protocol) servers", async () => (await import("./cli/cmd/mcp")).McpCommand as CommandModule),
-  TuiThreadCommand as CommandModule,
-  lazyCommand("attach <url>", "attach to a running sente server", async () => (await import("./cli/cmd/attach")).AttachCommand as CommandModule),
-  lazyCommand("run [message..]", "run sente with a message", async () => (await import("./cli/cmd/run")).RunCommand as CommandModule),
-  lazyCommand("generate", undefined, async () => (await import("./cli/cmd/generate")).GenerateCommand as CommandModule),
-  lazyCommand("debug", "debugging and troubleshooting tools", async () => (await import("./cli/cmd/debug")).DebugCommand as CommandModule),
-  lazyCommand("console", false, async () => (await import("./cli/cmd/account")).ConsoleCommand as CommandModule),
-  lazyCommand("providers", "manage AI providers and credentials", async () => (await import("./cli/cmd/providers")).ProvidersCommand as CommandModule, ["auth"]),
-  lazyCommand("agent", "manage agents", async () => (await import("./cli/cmd/agent")).AgentCommand as CommandModule),
-  lazyCommand("upgrade [target]", "upgrade sente to the latest or a specific version", async () => (await import("./cli/cmd/upgrade")).UpgradeCommand as CommandModule),
-  lazyCommand(
-    "uninstall",
-    "uninstall sente and remove all related files",
-    async () => (await import("./cli/cmd/uninstall")).UninstallCommand as unknown as CommandModule,
-  ),
-  lazyCommand("serve", "starts a headless sente server", async () => (await import("./cli/cmd/serve")).ServeCommand as CommandModule),
-  lazyCommand("web", "start sente server and open web interface", async () => (await import("./cli/cmd/web")).WebCommand as CommandModule),
-  lazyCommand("models [provider]", "list all available models", async () => (await import("./cli/cmd/models")).ModelsCommand as CommandModule),
-  lazyCommand("stats", "show token usage and cost statistics", async () => (await import("./cli/cmd/stats")).StatsCommand as CommandModule),
-  lazyCommand("export [sessionID]", "export session data as JSON", async () => (await import("./cli/cmd/export")).ExportCommand as CommandModule),
-  lazyCommand("import <file>", "import session data from JSON file or URL", async () => (await import("./cli/cmd/import")).ImportCommand as CommandModule),
-  lazyCommand("github", "manage GitHub agent", async () => (await import("./cli/cmd/github")).GithubCommand as CommandModule),
-  lazyCommand("pr <number>", "fetch and checkout a GitHub PR branch, then run sente", async () => (await import("./cli/cmd/pr")).PrCommand as CommandModule),
-  lazyCommand("session", "manage sessions", async () => (await import("./cli/cmd/session")).SessionCommand as CommandModule),
-  lazyCommand("plugin <module>", "install plugin and update config", async () => (await import("./cli/cmd/plug")).PluginCommand as CommandModule, ["plug"]),
-  lazyCommand("db", "database tools", async () => (await import("./cli/cmd/db")).DbCommand as CommandModule),
-]
 
 function show(out: string) {
   const text = out.trimStart()
