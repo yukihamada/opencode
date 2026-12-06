@@ -425,9 +425,23 @@ const live: Layer.Layer<
             // Adapter seam: both runtimes expose the same LLMEvent stream. Native
             // already returns one; AI SDK streams are converted here.
             const state = LLMAISDK.adapterState()
+            const timing = LLMAISDK.stepTiming(Date.now())
             return Stream.fromAsyncIterable(result.result.fullStream, (e) =>
               e instanceof Error ? e : new Error(String(e)),
             ).pipe(
+              Stream.tap((event) => {
+                const record = timing(event, Date.now())
+                if (!record) return Effect.void
+                const fields = {
+                  providerID: input.model.providerID,
+                  modelID: input.model.id,
+                  "session.id": input.sessionID,
+                  ...record,
+                }
+                return (record.firstOutputMs ?? record.totalMs) > LLMAISDK.SLOW_FIRST_OUTPUT_MS
+                  ? Effect.logWarning("slow model step", fields)
+                  : Effect.logInfo("model step timing", fields)
+              }),
               Stream.mapEffect((event) => LLMAISDK.toLLMEvents(state, event)),
               Stream.flatMap((events) => Stream.fromIterable(events)),
             )

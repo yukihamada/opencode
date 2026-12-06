@@ -19,6 +19,36 @@ export function adapterState() {
   }
 }
 
+// Per-step latency, so a slow provider turn can be told apart from a slow tool. The daily runs
+// spent 120-200s waiting on single teai/auto steps with nothing in the log between "stream" and
+// the tool call (runs/20261206, runs/20261207). `start-step` arrives once the response headers are
+// in; the first other part is the first model output. Returns a record at each `finish-step`.
+export function stepTiming(start: number) {
+  const state = { start, headers: undefined as number | undefined, output: undefined as number | undefined }
+  return (event: { type: string; response?: { modelId?: string } }, now: number) => {
+    if (event.type === "start") return
+    if (event.type === "start-step") {
+      state.headers ??= now - state.start
+      return
+    }
+    if (event.type !== "finish-step") {
+      if (event.type !== "finish") state.output ??= now - state.start
+      return
+    }
+    const record = {
+      headersMs: state.headers,
+      firstOutputMs: state.output,
+      totalMs: now - state.start,
+      responseModel: event.response?.modelId,
+    }
+    Object.assign(state, { start: now, headers: undefined, output: undefined })
+    return record
+  }
+}
+
+/** First output later than this is logged as a warning so it shows up in the daily error summary. */
+export const SLOW_FIRST_OUTPUT_MS = 60_000
+
 function finishReason(value: string | undefined): FinishReason {
   return Schema.is(FinishReason)(value) ? value : "unknown"
 }
