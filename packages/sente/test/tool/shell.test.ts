@@ -407,6 +407,28 @@ describe("tool.shell permissions", () => {
       ),
     )
 
+  // With sed in FILES, its script must not be read as a path: `sed '/foo/d' notes.txt` would
+  // otherwise resolve `/foo/d` and ask for `/foo/*`, a directory the command never touches.
+  if (process.platform !== "win32")
+    each("does not treat sed scripts as external paths", () =>
+      runIn(
+        projectRoot,
+        Effect.gen(function* () {
+          const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+          yield* run({ command: "sed '/sente-nowhere/d' missing.txt" }, capture(requests))
+          yield* run({ command: "sed -n -e '/sente-a/,/sente-b/p' missing.txt" }, capture(requests))
+          yield* run({ command: "sed --expression='/sente-c/d' missing.txt" }, capture(requests))
+          expect(requests.filter((r) => r.permission === "external_directory")).toEqual([])
+          // The file operand still counts.
+          const err = new Error("stop after permission")
+          expect(yield* fail({ command: "sed -n 1p /etc/hosts" }, capture(requests, err))).toMatchObject({
+            message: err.message,
+          })
+          expect(requests.find((r) => r.permission === "external_directory")?.patterns).toContain("/etc/*")
+        }),
+      ),
+    )
+
   each("does not ask for external_directory when cd targets a missing path", () =>
     runIn(
       projectRoot,
