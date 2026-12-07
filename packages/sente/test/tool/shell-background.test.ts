@@ -746,6 +746,21 @@ describe("shell tool description", () => {
       expect(note).toContain("offered once such a job exists")
     }),
   )
+
+  // 20261208 daily run: Sente checked fail-first with `git stash push <file> ...; git stash pop`.
+  // The stash stack is shared across worktrees, so an empty push followed by the unconditional pop
+  // takes another session's entry. The description must steer to a patch-file round trip instead.
+  it.effect("steers fail-first checks away from the shared git stash", () =>
+    Effect.sync(() => {
+      const limits = { maxLines: 2000, maxBytes: 51200 } as never
+      for (const name of ["bash", "zsh", "pwsh"]) {
+        const description = ShellPrompt.render(name, "darwin", limits, 1234, false).description
+        expect(description).toContain("Never run bare `git stash` / `git stash pop`")
+        expect(description).toMatch(/git apply -R \S+change\.patch/)
+        expect(description).not.toContain("${tmp}")
+      }
+    }),
+  )
 })
 
 // Windows: a timed-out PowerShell command that started a child keeps both alive in the background,
