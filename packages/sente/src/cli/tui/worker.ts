@@ -11,8 +11,10 @@ import { Heap } from "@/cli/heap"
 import { AppRuntime } from "@/effect/app-runtime"
 import { Effect } from "effect"
 import { disposeAllInstancesAndEmitGlobalDisposed } from "@/server/global-lifecycle"
+import { IdleGc } from "./idle-gc"
 
 Heap.start()
+const idleGc = IdleGc.start()
 
 const onUnhandledRejection = (_error: unknown) => {}
 
@@ -23,6 +25,7 @@ process.on("uncaughtException", onUncaughtException)
 
 // Subscribe to global events and forward them via RPC
 GlobalBus.on("event", (event) => {
+  idleGc?.touch()
   Rpc.emit("global.event", event)
 })
 
@@ -39,6 +42,7 @@ let server: Awaited<ReturnType<typeof Server.listen>> | undefined
 
 export const rpc = {
   fetch(input: FetchInput) {
+    idleGc?.touch()
     return fetchServer.fetch(input)
   },
   abort(input: { id: string }) {
@@ -92,6 +96,7 @@ export const rpc = {
     // Stop running config hooks first: terminating this worker does not close their lifeline pipe on every platform.
     const { ConfigHooksRunner } = await import("@/plugin/config-hooks")
     ConfigHooksRunner.killAll()
+    idleGc?.stop()
     await InstanceRuntime.disposeAllInstances()
     if (server) await server.stop(true)
     process.off("unhandledRejection", onUnhandledRejection)
