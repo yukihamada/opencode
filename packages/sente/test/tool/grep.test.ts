@@ -220,4 +220,17 @@ describe("tool.grep", () => {
       expect(requests.find((req) => req.permission === "external_directory")).toBeUndefined()
     }),
   )
+
+  // rg is only downloaded into Global.Path.bin when the Grep tool first runs, so telling the model
+  // to count matches with `rg` in Bash fails with "command not found" on a fresh environment
+  // (backlog 20261208). The tool's own output already reports the count, so the description must
+  // point there instead of unconditionally routing counting through Bash + rg.
+  it.instance("description points counting at this tool's own match count", () =>
+    Effect.gen(function* () {
+      const info = yield* GrepTool
+      const grep = yield* info.init()
+      expect(grep.description).toContain('Found N matches')
+      expect(grep.description).toContain("not always installed")
+    }),
+  )
 })
