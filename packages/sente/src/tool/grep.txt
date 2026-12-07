@@ -4,5 +4,5 @@
 - Filter files by pattern with the include parameter (eg. "*.js", "*.{ts,tsx}")
 - Returns file paths and line numbers with matching lines
 - Use this tool when you need to find files containing specific patterns
-- If you need to identify/count the number of matches within files, use the Bash tool with `rg` (ripgrep) directly. Do NOT use `grep`.
+- To count matches, read the count in this tool's output ("Found N matches"). The count stops at 100; "(more matches available)" means there are more. For an exact larger count, run this tool once first (it installs `rg` when missing), then use the Bash tool with `rg -c`. Do NOT use `grep`; `rg` is not always installed before that.
 - When you are doing an open-ended search that may require multiple rounds of globbing and grepping, use the Task tool instead
