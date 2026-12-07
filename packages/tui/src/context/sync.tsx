@@ -26,6 +26,8 @@ import { useEvent } from "./event"
 import { useSDK } from "./sdk"
 import { useTuiStartup } from "./runtime"
 import { createSimpleContext } from "./helper"
+import { SideSpend } from "@sente-ai/core/session/side-spend"
+import { applySideSpent } from "../util/spend"
 import { useExit } from "./exit"
 import { useArgs } from "./args"
 import { batch, onMount } from "solid-js"
@@ -173,6 +175,8 @@ export const {
         .then((x) => (x.data ?? []).toSorted((a, b) => a.id.localeCompare(b.id)))
     }
 
+    // Event ids already added to a session's /btw cost (a re-delivered event must not count twice).
+    const sideSpentSeen = new Set<string>()
     event.subscribe((event, { directory, workspace }) => {
       switch (event.type) {
         case "server.instance.disposed":
@@ -280,6 +284,14 @@ export const {
               }),
             )
           }
+          break
+        }
+        case "session.side_spent": {
+          // A /btw cost: the server only changes metadata.btw_spend, the same way here.
+          const result = search(store.session, event.properties.sessionID, (s) => s.id)
+          if (!result.found) break
+          const next = applySideSpent(store.session[result.index]!.metadata, event, sideSpentSeen, SideSpend.add)
+          if (next) setStore("session", result.index, "metadata", next)
           break
         }
         case "session.updated": {
@@ -448,6 +460,24 @@ export const {
     const exit = useExit()
     const args = useArgs()
 
+    const providerList: { loaded: boolean; pending?: Promise<void> } = { loaded: false }
+    function loadProviderList(input: { refresh?: boolean } = {}) {
+      if (providerList.pending && !input.refresh) return providerList.pending
+      const workspace = project.workspace.current()
+      const pending = sdk.client.provider
+        .list({ workspace }, { throwOnError: true })
+        .then((x) => {
+          providerList.loaded = true
+          setStore("provider_next", reconcile(x.data!))
+        })
+        .catch((error) => {
+          if (providerList.pending === pending) providerList.pending = undefined
+          throw error
+        })
+      providerList.pending = pending
+      return pending
+    }
+
     async function bootstrap(input: { fatal?: boolean } = {}) {
       const fatal = input.fatal ?? true
       const workspace = project.workspace.current()
@@ -456,6 +486,9 @@ export const {
 
       // blocking - include session.list when continuing a session
       const providersPromise = sdk.client.config.providers({ workspace }, { throwOnError: true })
+      // The full catalog (every provider and model, ~7 MB of JSON) is only needed by the
+      // "connect a provider" dialog. Load it there, and refresh it here only if it was loaded.
+      const providerListPromise = providerList.loaded ? loadProviderList({ refresh: true }) : undefined
       const capabilitiesPromise = sdk.client.experimental.capabilities
         .get({ workspace }, { throwOnError: true })
         .then((x) => x.data)
@@ -468,6 +501,7 @@ export const {
       const configPromise = sdk.client.config.get({ workspace }, { throwOnError: true })
       await Promise.all([
         providersPromise,
+        ...(providerListPromise ? [providerListPromise] : []),
         capabilitiesPromise,
         agentsPromise,
         configPromise,
@@ -670,6 +704,8 @@ export const {
         },
       },
       bootstrap,
+      /** Loads the full provider catalog (`data.provider_next`) on first use. */
+      loadProviderList,
     }
     return result
   },

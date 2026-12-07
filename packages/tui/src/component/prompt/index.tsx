@@ -34,7 +34,7 @@ import { usePromptHistory, type PromptInfo } from "../../prompt/history"
 import { computePromptTraits } from "../../prompt/traits"
 import { expandPastedTextPlaceholders, expandTrackedPastedText } from "../../prompt/part"
 import { usePromptStash } from "../../prompt/stash"
-import { deliverPrompt, sendFailureText, promptUnchanged } from "../../prompt/send"
+import { deliverPrompt, sendFailureText, promptUnchanged, hookBlockedText } from "../../prompt/send"
 import { DialogStash } from "../dialog-stash"
 import { type AutocompleteRef, Autocomplete } from "./autocomplete"
 import { useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
@@ -55,6 +55,9 @@ import { useLanguage } from "../../context/language"
 import { useUsageMode } from "../dialog-mode"
 import { invalidModeMessage, parseModeCommand } from "../../util/usage-mode"
 import { describeGoal, goalLabel, goalSettledNotice, readGoal, showsGoalLocally } from "../../util/goal"
+import { Loop } from "../../util/loop"
+import { useOptionalLoop } from "../../context/loop"
+import { DialogLoop } from "../dialog-loop"
 import {
   backend as dictationBackend,
   buildLexicon,
@@ -73,10 +76,12 @@ import {
   type VoiceSettings,
 } from "../../util/dictation"
 import { stopSpeaking } from "../../util/voice"
-import { spendLabel, todayCost, turnCostWithSubagents } from "../../util/spend"
+import { spendLabel, startOfDay, todayCost, turnCostWithSubagents } from "../../util/spend"
+import { btwText, parseBtwCommand } from "../../util/btw"
+import { DialogBtw } from "../dialog-btw"
 import { DialogWorkspaceUnavailable } from "../dialog-workspace-unavailable"
 import { useArgs } from "../../context/args"
-import { formatKeySequence, SENTE_BASE_MODE, useBindings, useKeymapSelector, useCommandShortcut, useLeaderActive, useOpencodeKeymap } from "../../keymap"
+import { formatKeySequence, SENTE_BASE_MODE, useBindings, useKeymapSelector, useCommandShortcut, useCommandSlashes, useLeaderActive, useOpencodeKeymap } from "../../keymap"
 import { useTuiConfig } from "../../config"
 import { usePromptWorkspace } from "./workspace"
 import { usePromptMove } from "./move"
@@ -195,6 +200,8 @@ export function Prompt(props: PromptProps) {
   const { theme, syntax } = useTheme()
   const kv = useKV()
   const language = useLanguage()
+  const loop = useOptionalLoop()
+  const commandSlashes = useCommandSlashes()
   const usageMode = useUsageMode()
   const animationsEnabled = createMemo(() => kv.get("animations_enabled", true))
   const list = createMemo(() => props.placeholders?.normal ?? [])
@@ -294,6 +301,31 @@ export function Prompt(props: PromptProps) {
       if (notice) toast.show({ ...notice, duration: 10000 })
     }),
   )
+  // /btw spend since local midnight across the project, from the server: it
+  // also covers sessions too old for the session list. Re-read whenever a
+  // /btw cost is recorded (any session, any client) and when the day changes.
+  const [sideToday, setSideToday] = createSignal({ usd: 0, partial: false })
+  const refreshSideToday = () =>
+    sdk.client.session
+      .btwSpend({ since: String(startOfDay(Date.now())) })
+      .then((result) => {
+        if (result.data) setSideToday(result.data)
+      })
+      .catch(() => {})
+  onMount(() => void refreshSideToday())
+  onCleanup(event.on("session.side_spent", () => void refreshSideToday()))
+  let midnight: ReturnType<typeof setTimeout> | undefined
+  const scheduleMidnight = () => {
+    midnight = setTimeout(
+      () => {
+        void refreshSideToday()
+        scheduleMidnight()
+      },
+      startOfDay(Date.now()) + 24 * 60 * 60 * 1000 - Date.now() + 1000,
+    )
+  }
+  scheduleMidnight()
+  onCleanup(() => clearTimeout(midnight))
 
   const usage = createMemo(() => {
     if (!props.sessionID) return
@@ -319,7 +351,10 @@ export function Prompt(props: PromptProps) {
               messages: sync.data.message,
             })
           : undefined,
-        today: todayCost({ sessions: sync.data.session, messages: sync.data.message, now: Date.now() }),
+        today: (() => {
+          const today = todayCost({ sessions: sync.data.session, messages: sync.data.message, now: Date.now() })
+          return { usd: today.usd + sideToday().usd, partial: today.partial || sideToday().partial }
+        })(),
       }),
     }
   })
@@ -1364,6 +1399,30 @@ export function Prompt(props: PromptProps) {
     bindings: tuiConfig.keybinds.get("prompt.voice"),
   }))
 
+  // `/btw` を入力候補から選んだら、質問を書けるように「/btw 」を入力欄に入れる。
+  useBindings(() => ({
+    enabled: !props.disabled && props.visible !== false,
+    commands: [
+      {
+        name: "prompt.btw",
+        namespace: "palette",
+        title: btwText(language.current()).command,
+        category: "Prompt",
+        slashName: "btw",
+        slashAliases: ["side"],
+        run: () => {
+          dialog.clear()
+          if (!input || input.isDestroyed) return
+          input.clear()
+          input.insertText("/btw ")
+          setStore("prompt", "input", "/btw ")
+          input.cursorOffset = Bun.stringWidth("/btw ")
+          input.focus()
+        },
+      },
+    ],
+  }))
+
   // `/v` を入力候補から選んだ時も、サーバーへ送らずここで録音を始める。
   useBindings(() => ({
     enabled: !props.disabled && props.visible !== false,
@@ -1589,6 +1648,95 @@ export function Prompt(props: PromptProps) {
     }
   })
 
+  function handleLoopCommand(loop: NonNullable<ReturnType<typeof useOptionalLoop>>, command: Loop.Command, agent: string) {
+    const t = loop.text()
+    if (command.type === "list") {
+      dialog.replace(() => <DialogLoop />)
+      return true
+    }
+    // 対象を省いた stop / resume は、開いている会話のループ全件が対象。
+    if (command.type === "stop") {
+      toast.show({ variant: "info", message: t.stopped(loop.stop(command.target, props.sessionID).length) })
+      return true
+    }
+    if (command.type === "resume") {
+      const result = loop.resume(command.target, props.sessionID)
+      toast.show({
+        variant: result.waiting.length ? "warning" : "info",
+        message: [result.resumed.length || !result.waiting.length ? t.resumed(result.resumed.length) : "", result.waiting.length ? t.waiting(result.waiting.length) : ""]
+          .filter(Boolean)
+          .join("\n"),
+      })
+      return true
+    }
+    if (command.type === "invalid") {
+      toast.show({ variant: "error", message: `${t.invalid[command.reason]}\n${t.usage}` })
+      return false
+    }
+    const prepared = Loop.prepareStart(command, {
+      sessionID: props.sessionID,
+      agent,
+      model: local.model.current(),
+      variant: local.model.variant.current(),
+      serverCommands: sync.data.command.map((item) => item.name),
+      localCommands: [
+        "mode",
+        "v",
+        "loop",
+        ...commandSlashes().flatMap((entry) => [entry.display, ...(entry.aliases ?? [])].map((name) => name.slice(1))),
+      ],
+    })
+    if ("error" in prepared) {
+      toast.show({ variant: "error", message: t[prepared.error] })
+      return false
+    }
+    const result = loop.start(prepared.input)
+    if (!result.item) {
+      toast.show({ variant: "error", message: t.limit })
+      return false
+    }
+    const until = new Date(result.item.expiresAt).toLocaleString(language.current() === "ja" ? "ja-JP" : "en-US", {
+      month: "numeric",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    })
+    // 会話の累計が費用確認ラインを超えていると、毎回承認が必要になるので先に知らせる。
+    const line = loop.costLine({
+      sessionID: prepared.input.target.sessionID,
+      agent: prepared.input.target.agent,
+      model: `${prepared.input.target.model.providerID}/${prepared.input.target.model.modelID}`,
+    })
+    toast.show({
+      variant: line === undefined ? "info" : "warning",
+      message: [
+        line === undefined ? "" : t.costLine(line),
+        command.rounded ? t.rounded : "",
+        command.capped.length ? t.capped(command.capped) : "",
+        command.tail.length
+          ? t.tail({
+              keys: command.tail,
+              maxRuns: result.item.maxRuns,
+              expiresIn: Loop.formatInterval(command.expiresIn),
+              budget: result.item.budget,
+            })
+          : "",
+        t.started({
+          id: result.item.id,
+          every: Loop.formatInterval(result.item.interval),
+          runs: result.item.maxRuns,
+          until,
+          budget: result.item.budget,
+          model: `${prepared.input.target.model.providerID}/${prepared.input.target.model.modelID}`,
+        }),
+      ]
+        .filter(Boolean)
+        .join("\n"),
+      duration: 12_000,
+    })
+    return true
+  }
+
   let submitting = false
   async function submit() {
     // Prevent overlapping invocations (e.g. a double-pressed Enter, or the
@@ -1676,6 +1824,41 @@ export function Prompt(props: PromptProps) {
       setStore("prompt", { input: "", parts: [] })
       setStore("extmarkToPartIndex", new Map())
       handleVoiceCommand(voiceCommand)
+      return true
+    }
+    // `/loop 5m 依頼` もサーバーへ送らず手元で登録する(このセッション内だけの繰り返し)。
+    const loopCommand = loop ? Loop.parseCommand(trimmed) : undefined
+    if (loop && loopCommand) {
+      const done = handleLoopCommand(loop, loopCommand, agent.name)
+      if (!done) return false
+      history.append(structuredClone(unwrap({ ...store.prompt, mode: store.mode })))
+      input.extmarks.clear()
+      input.clear()
+      setStore("prompt", { input: "", parts: [] })
+      setStore("extmarkToPartIndex", new Map())
+      return true
+    }
+    // `/btw <質問>` は会話に送らず、横から別リクエストで答える(実行中でも可・履歴に残さない)。
+    const btwCommand = parseBtwCommand(trimmed)
+    if (btwCommand) {
+      const text = btwText(language.current())
+      if (btwCommand.type === "empty") {
+        toast.show({ variant: "info", message: text.usage, duration: 6000 })
+        return true
+      }
+      const sessionID = props.sessionID
+      if (!sessionID) {
+        toast.show({ variant: "warning", message: text.noSession, duration: 6000 })
+        return true
+      }
+      history.append(structuredClone(unwrap({ ...store.prompt, mode: store.mode })))
+      input.extmarks.clear()
+      input.clear()
+      setStore("prompt", { input: "", parts: [] })
+      setStore("extmarkToPartIndex", new Map())
+      dialog.replace(() => (
+        <DialogBtw client={sdk.client} sessionID={sessionID} question={btwCommand.question} main={local.model.current()} />
+      ))
       return true
     }
     const selectedModel = local.model.current()
@@ -1769,11 +1952,17 @@ export function Prompt(props: PromptProps) {
         variant,
         commands: sync.data.command.map((command) => command.name),
         editorParts,
+        // ループのある会話では、入力欄からの依頼を本人の依頼として見分けられるよう ID を付けて送る。
+        messageID: loop?.list(sessionID).length ? loop.humanMessageID(sessionID) : undefined,
       },
       stash,
     ).then((result) => {
       if (result.sent) {
         if (result.editorSent && editorContext() === editorSelection) editor.markSelectionSent()
+        return
+      }
+      if (result.blocked !== undefined) {
+        toast.show({ ...hookBlockedText(result.blocked), variant: "warning", duration: 10000 })
         return
       }
       const text = sendFailureText()
@@ -2050,6 +2239,7 @@ export function Prompt(props: PromptProps) {
               maxHeight={maxHeight()}
               onContentChange={() => {
                 const value = input.plainText
+                loop?.typed(value)
                 setStore("prompt", "input", value)
                 auto()?.onInput(value)
                 syncExtmarksWithPromptParts()
@@ -2366,6 +2556,15 @@ export function Prompt(props: PromptProps) {
               <box paddingLeft={3}>
                 <text fg={theme.accent}>(new working copy)</text>
               </box>
+            </Match>
+            <Match when={!props.hint && props.sessionID && loop?.status(props.sessionID)}>
+              {(label) => (
+                <box marginLeft={1}>
+                  <text fg={theme.accent} wrapMode="none">
+                    {label()}
+                  </text>
+                </box>
+              )}
             </Match>
             <Match when={true}>
               {props.hint ?? (

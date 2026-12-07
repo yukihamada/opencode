@@ -1,8 +1,6 @@
 import { render, TimeToFirstDraw, useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { registerOpencodeSpinner } from "./component/register-spinner"
-import { createOpenTuiKeymapHost } from "@opentui/keymap/opentui"
-import { Keymap } from "@opentui/keymap"
-import { registerDefaultKeys, registerEnabledFields, registerMetadataFields } from "@opentui/keymap/addons"
+import { createSenteKeymap } from "./keymap-host"
 import { Deferred, Effect } from "effect"
 import { Global } from "@sente-ai/core/global"
 import { Flag } from "@sente-ai/core/flag/flag"
@@ -44,6 +42,7 @@ import { EditorContextProvider } from "./context/editor"
 import { useEvent } from "./context/event"
 import { SDKProvider, useSDK } from "./context/sdk"
 import { StartupLoading } from "./component/startup-loading"
+import { themeModeWaitMs } from "./util/theme-wait"
 import { SyncProvider, useSync } from "./context/sync"
 import { DataProvider } from "./context/data"
 import { LocationProvider } from "./context/location"
@@ -59,6 +58,9 @@ import { DialogLanguage } from "./component/dialog-language"
 import { DialogMode } from "./component/dialog-mode"
 import { useLanguage } from "./context/language"
 import { DialogHelp } from "./ui/dialog-help"
+import { LoopProvider } from "./context/loop"
+import { DialogLoop } from "./component/dialog-loop"
+import { loopText } from "./util/loop-text"
 import { DialogOnboarding } from "./ui/dialog-onboarding"
 import { ONBOARDING_KEY, shouldShowOnboarding } from "./onboarding"
 import { DialogAgent } from "./component/dialog-agent"
@@ -289,7 +291,10 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
       yield* Effect.tryPromise(async () => {
         // Prewarm palette before ThemeProvider mounts so `system` theme avoids a first-paint fallback flash.
         void renderer.getPalette({ size: 16 }).catch(() => undefined)
-        const mode = (await renderer.waitForThemeMode(1000)) ?? "dark"
+        // Terminals that support the color-scheme query answer within a few ms; ones that do not
+        // (tmux, Terminal.app in our measurements) never answer, and waiting 1 s for them was the
+        // largest single part of startup. ThemeProvider still applies a late answer (THEME_MODE event).
+        const mode = (await renderer.waitForThemeMode(themeModeWaitMs())) ?? "dark"
         if (renderer.isDestroyed) return
 
         await render(() => {
@@ -359,24 +364,26 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                                   <ThemeProvider mode={mode}>
                                                     <LocalProvider>
                                                       <PromptStashProvider>
-                                                        <DialogProvider>
-                                                          <FrecencyProvider>
-                                                            <PromptHistoryProvider>
-                                                              <PromptRefProvider>
-                                                                <EditorContextProvider>
-                                                                  <LocationProvider>
-                                                                    <App
-                                                                      onSnapshot={input.onSnapshot}
-                                                                      onEnv={input.onEnv}
-                                                                      notice={input.notice}
-                                                                      pluginHost={input.pluginHost}
-                                                                    />
-                                                                  </LocationProvider>
-                                                                </EditorContextProvider>
-                                                              </PromptRefProvider>
-                                                            </PromptHistoryProvider>
-                                                          </FrecencyProvider>
-                                                        </DialogProvider>
+                                                        <LoopProvider>
+                                                          <DialogProvider>
+                                                            <FrecencyProvider>
+                                                              <PromptHistoryProvider>
+                                                                <PromptRefProvider>
+                                                                  <EditorContextProvider>
+                                                                    <LocationProvider>
+                                                                      <App
+                                                                        onSnapshot={input.onSnapshot}
+                                                                        onEnv={input.onEnv}
+                                                                        notice={input.notice}
+                                                                        pluginHost={input.pluginHost}
+                                                                      />
+                                                                    </LocationProvider>
+                                                                  </EditorContextProvider>
+                                                                </PromptRefProvider>
+                                                              </PromptHistoryProvider>
+                                                            </FrecencyProvider>
+                                                          </DialogProvider>
+                                                        </LoopProvider>
                                                       </PromptStashProvider>
                                                     </LocalProvider>
                                                   </ThemeProvider>
@@ -919,6 +926,13 @@ function App(props: {
         category: "Session",
       },
       {
+        name: "sente.loop",
+        title: loopText(language.current()).title,
+        slashName: "loop",
+        run: () => dialog.replace(() => <DialogLoop />),
+        category: "Session",
+      },
+      {
         name: "sente.cost-limit",
         title: language.current().startsWith("ja") ? "依頼ごとの費用上限" : "Task cost limit",
         slashName: "cost",
@@ -1328,23 +1342,3 @@ function App(props: {
 }
 
 
-// keymap は「同じ画面部品に重ねたキー割り当て層」ごとに destroyed 購読を1つ足す。
-// 入力欄などには正当に11層以上重なるため、既定上限10を超えると起動のたびに
-// MaxListenersExceededWarning が画面下に出ていた(リークではない: 層の解除時に off される)。
-// 購読数に合わせて上限だけ引き上げ、それ以外は createDefaultOpenTuiKeymap と同じ構成にする。
-function createSenteKeymap(renderer: CliRenderer) {
-  if (renderer.isDestroyed) throw new Error("Cannot create a keymap for a destroyed renderer")
-  const host = createOpenTuiKeymapHost(renderer)
-  const onTargetDestroy = host.onTargetDestroy.bind(host)
-  host.onTargetDestroy = (target, listener) => {
-    const needed = target.listenerCount(RenderableEvents.DESTROYED) + 1
-    const max = target.getMaxListeners()
-    if (max !== 0 && needed > max) target.setMaxListeners(Math.max(needed, max * 2))
-    return onTargetDestroy(target, listener)
-  }
-  const keymap = new Keymap(host)
-  registerDefaultKeys(keymap)
-  registerEnabledFields(keymap)
-  registerMetadataFields(keymap)
-  return keymap
-}

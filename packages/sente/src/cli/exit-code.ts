@@ -43,11 +43,21 @@ export const ExitCode = {
    */
   PermissionDenied: 7,
   /**
+  /**
    * `sente run --goal` ended without the reviewer agreeing the condition is met:
    * stopped at its budget or round limit, blocked, repeating, or interrupted. The
    * reason is printed (and emitted as a `goal` event with --format json).
    */
   GoalUnmet: 8,
+  /**
+   * `sente run --attach` ended while background shell commands its own turn started had not finished:
+   * in a session it created it stopped them (interrupting that session); in one it joined (-s/-c) they
+   * keep running on the server until they end or reach the background time limit. Either way the
+   * answer may describe work that is not done. Restarting would only run it twice.
+   *
+   * 9, not 8: 8 is GoalUnmet (the /goal work, #75).
+   */
+  Unfinished: 9,
   /**
    * The TUI asks to be relaunched with --resume (after a compaction).
    *
