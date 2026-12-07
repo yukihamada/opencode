@@ -16,6 +16,7 @@ ${commandSection}
 - Write a concise commit message that matches the repo style.
 - Do not update git config, skip hooks, use interactive `-i`, force-push, or create empty commits unless explicitly requested.
 - If a commit fails or hooks reject it, fix the issue and create a new commit; do not amend the failed commit.
+- The git stash stack is shared by every worktree and session of the repository. Never run bare `git stash` / `git stash pop`: when nothing was stashed, `pop` takes someone else's entry. To check that a test fails without your change, save it with `git diff -- <file> > ${tmp}/change.patch`, undo it with `git apply -R ${tmp}/change.patch`, run the test, then re-apply with `git apply ${tmp}/change.patch`.
 - Before creating a PR, inspect status, diff, remote tracking, recent commits, and the diff from the base branch.
 - Review all commits included in the PR, not just the latest commit.
 - Use `gh` for GitHub tasks, including PRs, issues, checks, and releases; return the PR URL when done.
