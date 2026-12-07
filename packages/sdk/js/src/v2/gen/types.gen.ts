@@ -1954,6 +1954,22 @@ export type Config = {
         },
       ]
   >
+  /**
+   * Shell commands run on events, in the Claude Code hooks format. Supported events: PreToolUse, PostToolUse, UserPromptSubmit, Stop, SessionStart, Notification. Hooks from a project's own config or a remote organization config run only after `sente hooks trust`.
+   */
+  hooks?: {
+    [key: string]: Array<{
+      matcher?: string
+      hooks: Array<{
+        /**
+         * Hook type. Only "command" is supported; entries of any other type are skipped.
+         */
+        type: string
+        command?: string
+        timeout?: number
+      }>
+    }>
+  }
   share?: "manual" | "auto" | "disabled"
   autoshare?: boolean
   /**
