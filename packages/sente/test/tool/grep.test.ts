@@ -231,6 +231,8 @@ describe("tool.grep", () => {
       const grep = yield* info.init()
       expect(grep.description).toContain('Found N matches')
       expect(grep.description).toContain("not always installed")
+      // The count is capped at the tool's 100-row limit, so the description must say so.
+      expect(grep.description).toContain("stops at 100")
     }),
   )
 })
