@@ -11,7 +11,7 @@ describe("CliCommands", () => {
     const all = await CliCommands.all()
     const registered = all.flatMap((command) => names(command as never))
     for (const name of registered) expect(CliCommands.NAMES.has(name)).toBe(true)
-    expect(all.length).toBe(23)
+    expect(all.length).toBe(24)
   })
 
   test("only the plain TUI invocation skips the other commands", () => {
