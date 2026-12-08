@@ -59,6 +59,7 @@ const commands = [
   lazyCommand("web", "start sente server and open web interface", async () => (await import("./cli/cmd/web")).WebCommand as CommandModule),
   lazyCommand("models [provider]", "list all available models", async () => (await import("./cli/cmd/models")).ModelsCommand as CommandModule),
   lazyCommand("stats", "show token usage and cost statistics", async () => (await import("./cli/cmd/stats")).StatsCommand as CommandModule),
+  lazyCommand("open [product]", "open a product's official URL (products.json)", async () => (await import("./cli/cmd/open")).OpenCommand as CommandModule),
   lazyCommand("export [sessionID]", "export session data as JSON", async () => (await import("./cli/cmd/export")).ExportCommand as CommandModule),
   lazyCommand("import <file>", "import session data from JSON file or URL", async () => (await import("./cli/cmd/import")).ImportCommand as CommandModule),
   lazyCommand("github", "manage GitHub agent", async () => (await import("./cli/cmd/github")).GithubCommand as CommandModule),
