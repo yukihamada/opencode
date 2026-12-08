@@ -33,12 +33,13 @@ class Fake:
         self.lock = threading.Lock()
         self.reset()
 
-    def reset(self, fail=0, status=503, todo=False, hold=0.0):
+    def reset(self, fail=0, status=503, todo=False, hold=0.0, prompt_tokens=197665):
         with self.lock:
             self.fail = fail  # main calls to fail before succeeding (-1 = always)
             self.status = status
             self.todo = todo  # first main call answers with a todowrite tool call
             self.hold = hold  # seconds to keep each successful main call open
+            self.prompt_tokens = prompt_tokens  # input tokens each call reports as used (sets its recorded cost)
             self.main = 0
             self.other = 0
 
@@ -98,7 +99,7 @@ def handler(fake):
                     {**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": value}, "finish_reason": None}]},
                     {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
                 ]
-            chunks.append({**base, "choices": [], "usage": {"prompt_tokens": 197665, "completion_tokens": 12, "total_tokens": 197677}})
+            chunks.append({**base, "choices": [], "usage": {"prompt_tokens": fake.prompt_tokens, "completion_tokens": 12, "total_tokens": fake.prompt_tokens + 12}})
             self.send_response(200)
             self.send_header("content-type", "text/event-stream")
             self.send_header("cache-control", "no-cache")
@@ -284,11 +285,15 @@ def cases(bench):
         bench.check("gate-high", "上限が見積より高ければ確認なしで実行する", code == 0 and fake.main == 1 and OK_TEXT in out, f"exit={code} main={fake.main}\n{out}")
 
     def gate_settles():
-        # Each call is estimated at about $5.40. Two calls plus the title call would be $16 if finished
-        # calls kept counting at their estimate; they must drop to their recorded cost instead.
-        fake.reset(todo=True)
-        code, out = bench.run({"SENTE_COST_LIMIT_USD": "12"})
-        bench.check("gate-settles", "終わった呼び出しは見積ではなく実費で数えるので、上限 $12 でも続けて実行できる", code == 0 and fake.main == 2 and OK_TEXT in out, f"exit={code} main={fake.main} (期待 2)\n{out}")
+        # Each call is estimated at $5.40 plus $45/M request tokens, and records 20k input tokens
+        # ($0.60) once finished. Counted at its recorded cost, the first call leaves room for the
+        # second under $8 until the request reaches about 44k tokens. Counted at its estimate, two
+        # calls are over $10.80 and the second is stopped. With the old $12 limit and $5.93 recorded
+        # per call the two differed by cents, and a 75-token system prompt line failed the release
+        # (sente-release run 48167366815).
+        fake.reset(todo=True, prompt_tokens=20000)
+        code, out = bench.run({"SENTE_COST_LIMIT_USD": "8"})
+        bench.check("gate-settles", "終わった呼び出しは見積ではなく実費で数えるので、上限 $8 でも続けて実行できる", code == 0 and fake.main == 2 and OK_TEXT in out, f"exit={code} main={fake.main} (期待 2)\n{out}")
 
     def gate_allow():
         fake.reset()
