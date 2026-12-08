@@ -32,6 +32,10 @@ describe("unattended.danger", () => {
     ["env FOO=1 nohup git push", ["git-remote-write"]],
     ["git reset --hard HEAD~1", ["git-destructive"]],
     ["git clean -fdx", ["git-destructive"]],
+    ["git stash pop", ["git-destructive"]],
+    ["git stash apply", ["git-destructive"]],
+    ["git stash drop", ["git-destructive"]],
+    ["git stash clear", ["git-destructive"]],
     ["rm -rf build", ["delete"]],
     ["rm file.txt", ["delete"]],
     ["find . -name '*.tmp' -delete", ["delete"]],
@@ -149,6 +153,14 @@ describe("unattended.decide — allowlists", () => {
     expect(verdict.danger).toEqual(["git-remote-write"])
     expect(bash(withAllow({ bash: ["git *"] }), "git push").allow).toBe(false)
     expect(bash(withAllow({ bash: ["curl *"] }), "curl -X POST https://x").allow).toBe(false)
+  })
+
+  test("a wildcard never approves the shared git stash pop", () => {
+    // The stash stack is shared across worktrees; `git stash pop` can consume another session's
+    // entry, so a broad `git *` allow must not approve it (runs/20261208).
+    const verdict = bash(withAllow({ bash: ["git *"] }), "git stash pop")
+    expect(verdict.allow).toBe(false)
+    expect(verdict.danger).toEqual(["git-destructive"])
   })
 
   test("an explicit pattern approves exactly the named dangerous command", () => {
