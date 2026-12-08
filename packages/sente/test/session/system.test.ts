@@ -113,6 +113,16 @@ describe("session.system", () => {
     }
   })
 
+  test("the default prompt forbids reporting checks that were not run", () => {
+    // 20261209 daily run: the model wrote "let me confirm by checking the old behavior", never ran it,
+    // then reported the fail-first check as done. Router IDs like teai's "auto" use this prompt.
+    for (const id of ["auto", "deepseek/deepseek-v4.1-flash"]) {
+      const prompt = SystemPrompt.provider({ api: { id } } as Provider.Model)[0]
+      expect(prompt).toContain("Report only checks you actually ran in this session.")
+      expect(prompt).toContain("If you skip it, say it was not run.")
+    }
+  })
+
   test("selects the Kimi prompt for official provider model IDs", () => {
     for (const providerID of ["kimi-for-coding", "moonshotai", "moonshotai-cn"]) {
       const prompt = SystemPrompt.provider({ providerID, api: { id: "k3" } } as Provider.Model)[0]
