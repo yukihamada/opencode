@@ -271,7 +271,10 @@ const DANGER: DangerRule[] = [
       if (sub === "checkout" && (rest.includes("--") || rest.includes("."))) return true
       if (sub === "restore") return true
       if (sub === "branch" && hasShort(rest, "D")) return true
-      if (sub === "stash" && ["drop", "clear"].includes(rest[0] ?? "")) return true
+      // The stash stack is shared by every worktree and session of the repository. `pop`/`apply`
+      // read an entry someone else may have pushed, and `pop` removes it; `drop`/`clear` delete.
+      // None of these are safe to run where nobody can approve the target (runs/20261208).
+      if (sub === "stash" && ["pop", "apply", "drop", "clear"].includes(rest[0] ?? "")) return true
       if (sub === "filter-branch" || sub === "filter-repo") return true
       return false
     },
