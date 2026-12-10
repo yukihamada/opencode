@@ -44,11 +44,14 @@ type ReadRunStdinOptions = {
   stat?: () => Pick<fs.Stats, "isFIFO" | "isFile">
   readAll?: () => Promise<string>
   graceMs?: number
+  idleMs?: number
 }
 
 // `sente run "依頼"` を呼び出し元が閉じない標準入力(ソケット等)つきで起動すると、
 // EOF を待って永久に止まっていた。依頼が引数にあり、標準入力がパイプでもファイルでもない時は、
-// EOF が来なくても、短い猶予のあいだ新しいデータが来なければ受信済みの内容で進む。
+// EOF が来なくても、最初のデータを短い猶予(graceMs)だけ待ち、受信後は idleMs のあいだ
+// 新しいデータが来なければ受信済みの内容で進む。受信後の待ちを長めにするのは、
+// 少しずつ書き込む呼び出し元(Node の child_process はソケットで渡す)の入力を途中で切らないため。
 export async function readRunStdin(options: ReadRunStdinOptions): Promise<string | undefined> {
   const stdin = options.stdin ?? process.stdin
   const readAll = options.readAll ?? (() => Bun.stdin.text())
@@ -64,6 +67,7 @@ export async function readRunStdin(options: ReadRunStdinOptions): Promise<string
   if (stat.isFIFO() || stat.isFile()) return readAll()
 
   const graceMs = options.graceMs ?? 300
+  const idleMs = options.idleMs ?? 2000
   return new Promise<string | undefined>((resolve) => {
     const chunks: Buffer[] = []
     let done = false
@@ -79,9 +83,10 @@ export async function readRunStdin(options: ReadRunStdinOptions): Promise<string
     }
     const onData = (chunk: Buffer | string) => {
       chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk)
-      timer.refresh()
+      clearTimeout(timer)
+      timer = setTimeout(finish, idleMs)
     }
-    const timer = setTimeout(finish, graceMs)
+    let timer = setTimeout(finish, graceMs)
     stdin.on("data", onData)
     stdin.on("end", finish)
     stdin.on("error", finish)
