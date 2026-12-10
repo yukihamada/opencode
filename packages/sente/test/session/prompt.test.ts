@@ -8,7 +8,7 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { expect } from "bun:test"
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer } from "effect"
 import path from "path"
-import { fileURLToPath } from "url"
+import { fileURLToPath, pathToFileURL } from "url"
 import { NamedError } from "@sente-ai/core/util/error"
 import { Agent as AgentSvc } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
@@ -988,6 +988,43 @@ it.instance("loop continues when finish is tool-calls", () =>
       expect(result.parts.some((part) => part.type === "text" && part.text === "second")).toBe(true)
       expect(result.info.finish).toBe("stop")
     }
+  }),
+)
+
+it.instance("workflow guard stops after three rejections and accepts a new request in the same session", () =>
+  Effect.gen(function* () {
+    const { directory } = yield* TestInstance
+    const plugin = path.join(directory, "reject-workflow.mjs")
+    yield* writeText(plugin, `export default async () => ({ "tool.execute.before": (input) => {
+      if (input.tool === "grep") throw new Error("Sente: five identical results without progress.")
+    } })`)
+    const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), plugin: [pathToFileURL(plugin).href] }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const session = yield* sessions.create({ title: "Pinned" })
+    const ask = (text: string) => prompt.prompt({ sessionID: session.id, agent: "build", parts: [{ type: "text", text }] })
+
+    for (let i = 0; i < 3; i++) yield* llm.tool("grep", { pattern: "same", path: directory })
+    yield* llm.textMatch(isTitle, "Pinned")
+    yield* llm.textMatch(isWork, "new request completed")
+
+    const stopped = yield* ask("repeat the same attempt")
+    expect(yield* llm.calls).toBe(3)
+    const notes = stopped.parts.filter((part) => part.type === "text" && part.metadata?.workflowLoop)
+    expect(notes).toHaveLength(1)
+
+    const resumed = yield* prompt.loop({ sessionID: session.id })
+    expect(resumed.info.id).toBe(stopped.info.id)
+    expect(resumed.parts).toEqual(stopped.parts)
+    expect(yield* llm.calls).toBe(3)
+
+    const note = notes[0]
+    if (note?.type !== "text") throw new Error("missing stop note")
+    expect(note.time?.end).toBeDefined()
+    yield* sessions.updatePart({ ...note, metadata: { executionStopped: true } })
+    const next = yield* ask("try a different approach")
+    expect(workHits(yield* llm.hits)).toHaveLength(4)
+    expect(next.parts.some((part) => part.type === "text" && part.text === "new request completed")).toBe(true)
   }),
 )
 

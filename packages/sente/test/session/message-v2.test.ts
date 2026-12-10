@@ -112,6 +112,35 @@ function basePart(messageID: string, id: string) {
 }
 
 describe("session.message-v2.toModelMessage", () => {
+  test("omits local stop markers while retaining provider metadata on replay", async () => {
+    const messageID = "m-assistant"
+    const stop = { executionStopped: true, workflowLoop: { reason: "repeated tool rejection" } }
+    const input: SessionV1.WithParts[] = [
+      {
+        info: assistantInfo(messageID, "m-user"),
+        parts: [
+          { ...basePart(messageID, "p1"), type: "text", text: "Stopped", metadata: stop },
+          {
+            ...basePart(messageID, "p2"),
+            type: "text",
+            text: "Earlier answer",
+            metadata: { ...stop, openai: { itemId: "msg_123" } },
+          },
+        ],
+      },
+    ]
+
+    expect(await MessageV2.toModelMessages(input, model)).toEqual([
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Stopped" },
+          { type: "text", text: "Earlier answer", providerOptions: { openai: { itemId: "msg_123" } } },
+        ],
+      },
+    ])
+  })
+
   test("filters out messages with no parts", async () => {
     const input: SessionV1.WithParts[] = [
       {
