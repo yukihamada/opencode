@@ -33,11 +33,12 @@ class Fake:
         self.lock = threading.Lock()
         self.reset()
 
-    def reset(self, fail=0, status=503, todo=False, hold=0.0):
+    def reset(self, fail=0, status=503, todo=False, hold=0.0, todo_prompt_tokens=197665):
         with self.lock:
             self.fail = fail  # main calls to fail before succeeding (-1 = always)
             self.status = status
             self.todo = todo  # first main call answers with a todowrite tool call
+            self.todo_prompt_tokens = todo_prompt_tokens
             self.hold = hold  # seconds to keep each successful main call open
             self.main = 0
             self.other = 0
@@ -54,7 +55,7 @@ class Fake:
                 return ("error", self.status)
             if self.todo:
                 self.todo = False
-                return ("todo", None)
+                return ("todo", self.todo_prompt_tokens)
             return ("text", OK_TEXT)
 
 
@@ -98,7 +99,8 @@ def handler(fake):
                     {**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": value}, "finish_reason": None}]},
                     {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
                 ]
-            chunks.append({**base, "choices": [], "usage": {"prompt_tokens": 197665, "completion_tokens": 12, "total_tokens": 197677}})
+            prompt_tokens = value if kind == "todo" else 197665
+            chunks.append({**base, "choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 12, "total_tokens": prompt_tokens + 12}})
             self.send_response(200)
             self.send_header("content-type", "text/event-stream")
             self.send_header("cache-control", "no-cache")
@@ -284,11 +286,24 @@ def cases(bench):
         bench.check("gate-high", "上限が見積より高ければ確認なしで実行する", code == 0 and fake.main == 1 and OK_TEXT in out, f"exit={code} main={fake.main}\n{out}")
 
     def gate_settles():
-        # Each call is estimated at about $5.40. Two calls plus the title call would be $16 if finished
-        # calls kept counting at their estimate; they must drop to their recorded cost instead.
-        fake.reset(todo=True)
-        code, out = bench.run({"SENTE_COST_LIMIT_USD": "12"})
-        bench.check("gate-settles", "終わった呼び出しは見積ではなく実費で数えるので、上限 $12 でも続けて実行できる", code == 0 and fake.main == 2 and OK_TEXT in out, f"exit={code} main={fake.main} (期待 2)\n{out}")
+        # Two main estimates exceed $10 even before counting input ($4.80 output
+        # each, plus a 20k input allowance). A cheap first step's actual usage
+        # lets the second call through; the same step reporting ~$9 does not.
+        limit = {"SENTE_COST_LIMIT_USD": "10"}
+        fake.reset(todo=True, todo_prompt_tokens=1000)
+        cheap_code, cheap_out = bench.run(limit)
+        cheap_calls = fake.main
+        fake.reset(todo=True, todo_prompt_tokens=300000)
+        costly_code, costly_out = bench.run(limit)
+        cheap_ok = cheap_code == 0 and cheap_calls == 2 and OK_TEXT in cheap_out and "request_cost" not in cheap_out
+        costly_ok = costly_code != 0 and fake.main == 1 and OK_TEXT not in costly_out and "request_cost" in costly_out
+        detail = []
+        if not cheap_ok:
+            detail.append(f"low usage: exit={cheap_code} main={cheap_calls} (期待 2、承認なし)\n{cheap_out}")
+        if not costly_ok:
+            detail.append(f"high usage: exit={costly_code} main={fake.main} (期待 1、費用承認で停止)\n{costly_out}")
+        bench.check("gate-settles", "初回の実費が低いと2回目を実行し、同じ上限で初回の実費が高いと2回目の前に止まる",
+                    cheap_ok and costly_ok, "\n".join(detail))
 
     def gate_allow():
         fake.reset()
