@@ -284,10 +284,17 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
         if (part.type === "text" && SessionGoal.isSettledNote(part)) continue
         if (part.type === "text") {
           const text = part.text === "" && hasSignedReasoning ? " " : part.text
+          // Local stop markers are not provider metadata. The legacy boolean
+          // also fails the SDK's provider-metadata schema when replayed.
+          const metadata = part.metadata
+            ? Object.fromEntries(
+                Object.entries(part.metadata).filter(([key]) => key !== "executionStopped" && key !== "workflowLoop"),
+              )
+            : undefined
           assistantMessage.parts.push({
             type: "text",
             text,
-            ...(differentModel ? {} : { providerMetadata: part.metadata }),
+            ...(!differentModel && metadata && Object.keys(metadata).length > 0 ? { providerMetadata: metadata } : {}),
           })
         }
         if (part.type === "step-start")

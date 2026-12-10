@@ -65,6 +65,7 @@ import { Todo } from "./todo"
 import { SessionTools } from "./tools"
 import { SessionTitle } from "./title"
 import { SessionModelFallback } from "./model-fallback"
+import { SessionEscalation } from "./escalation"
 import { ProviderQuota } from "@/provider/quota"
 import { LLMEvent } from "@sente-ai/llm"
 
@@ -1157,6 +1158,23 @@ const layer = Layer.effect(
           const lastAssistantMsg = msgs.findLast(
             (msg) => msg.info.role === "assistant" && msg.info.id === lastAssistant?.id,
           )
+          // The plugin rejects each repeat, but the model still sees a tool result
+          // and can try again. Stop before requesting another provider turn.
+          if (lastAssistantMsg && SessionEscalation.workflowLoop(msgs)) {
+            if (!lastAssistantMsg.parts.some((part) => part.type === "text" && part.metadata?.workflowLoop)) {
+              const now = Date.now()
+              yield* sessions.updatePart({
+                id: PartID.ascending(),
+                messageID: lastAssistantMsg.info.id,
+                sessionID,
+                type: "text",
+                text: SessionEscalation.workflowLoopNote(),
+                time: { start: now, end: now },
+                metadata: { workflowLoop: { stopped: true } },
+              })
+            }
+            break
+          }
           // Some providers return "stop" even when the assistant message contains
           // tool calls. Keep the loop running so tool results can be sent back to
           // the model, but ignore cleanup-marked interrupted orphans.

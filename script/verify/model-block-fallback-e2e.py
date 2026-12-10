@@ -7,6 +7,18 @@ touches the user's config, sessions, credits or any real model API).
   fake/blocked  always answers 503 "... is blocked at the account level ..." (teai's text)
   fake/ok       answers normally
 
+Cases:
+  normal        main model is healthy -> the configured fallback (small_model) must NOT be called
+  fallback      main model blocked    -> Sente moves to small_model and finishes
+  env-first     SENTE_FALLBACK_MODELS overrides the fallback model
+  no-fallback   no alternative        -> stops after the bounded auto-resume retries
+
+Scope: this verifies routing / fallback behaviour only. It does NOT verify model quality,
+reasoning difficulty, or real-provider billing.
+
+Cost: every request is served by a loopback fake server whose models declare cost 0/0, so
+fixture cost is exactly 0. Real provider billing is NOT measured here.
+
 Usage: model-block-fallback-e2e.py --binary PATH
 Exit code is 0 only when every case passes.
 """
@@ -18,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 OK_TEXT = "検証OK"
@@ -26,19 +39,24 @@ BLOCKED = (
     "is blocked at the account level (upstream returned 400, typically an exhausted balance or a revoked key). "
     "The route reopens automatically once a background probe succeeds; other models on unaffected providers keep working."
 )
+BLOCKED_ID = "anthropic/claude-sonnet-5"
+OK_ID = "z-ai/glm-5.3-flash"
 
 
 class Fake:
     def __init__(self):
         self.lock = threading.Lock()
         self.calls = {}
+        self.total = 0
 
     def reset(self):
         with self.lock:
             self.calls = {}
+            self.total = 0
 
     def hit(self, model, main):
         with self.lock:
+            self.total += 1
             key = f"{model}:{'main' if main else 'other'}"
             self.calls[key] = self.calls.get(key, 0) + 1
 
@@ -108,19 +126,20 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     root = tempfile.mkdtemp(prefix="sente-block-")
     results = []
+    stats = []
 
-    def run(name, small_model, extra_env=None):
+    def run(name, main_model, small_model, extra_env=None):
         fake.reset()
         home = os.path.join(root, name)
         project = os.path.join(home, "project")
         os.makedirs(os.path.join(home, ".config", "sente"))
         os.makedirs(project)
         config = {
-            "model": "fake/blocked", "small_model": small_model, "autoupdate": False, "share": "disabled",
+            "model": main_model, "small_model": small_model, "autoupdate": False, "share": "disabled",
             "provider": {"fake": {
                 "name": "Fake", "npm": "@ai-sdk/openai-compatible", "env": [],
                 "options": {"apiKey": "check-key", "baseURL": url},
-                "models": {"blocked": model("anthropic/claude-sonnet-5"), "ok": model("z-ai/glm-5.3-flash")},
+                "models": {"blocked": model(BLOCKED_ID), "ok": model(OK_ID)},
             }},
         }
         with open(os.path.join(home, ".config", "sente", "sente.json"), "w") as f:
@@ -131,43 +150,73 @@ def main():
                "XDG_DATA_HOME": os.path.join(home, ".local", "share"), "XDG_STATE_HOME": os.path.join(home, ".local", "state"),
                "XDG_CACHE_HOME": os.path.join(home, ".cache"), "LANG": "ja_JP.UTF-8", "TE_LANG": "ja",
                "SENTE_DISABLE_AUTOUPDATE": "1", "SENTE_AUTO_RESUME_BASE_MS": "50", **(extra_env or {})}
+        t0 = time.monotonic()
         try:
-            done = subprocess.run([args.binary, "run", "--pure", "-m", "fake/blocked", "check"], cwd=project, env=env,
+            done = subprocess.run([args.binary, "run", "--pure", "-m", main_model, "check"], cwd=project, env=env,
                                   capture_output=True, text=True, timeout=180)
-            return done.returncode, done.stdout + done.stderr, dict(fake.calls)
+            code, out = done.returncode, done.stdout + done.stderr
         except subprocess.TimeoutExpired as e:
-            return -1, f"timeout\n{e.stdout or ''}{e.stderr or ''}", dict(fake.calls)
+            code, out = -1, f"timeout\n{e.stdout or ''}{e.stderr or ''}"
+        elapsed = time.monotonic() - t0
+        return {"code": code, "out": out, "calls": dict(fake.calls), "posts": fake.total, "seconds": elapsed}
 
-    def check(name, desc, ok, detail):
+    def check(name, desc, ok, detail, r):
         results.append((name, ok))
+        stats.append({"name": name, "ok": ok, "seconds": r["seconds"], "posts": r["posts"], "calls": r["calls"]})
         print(f"{'✅' if ok else '❌'} {name}: {desc}")
         if not ok:
             print("   " + detail.replace("\n", "\n   ")[:3000])
 
-    code, out, calls = run("fallback", "fake/ok")
-    blocked = calls.get("anthropic/claude-sonnet-5:main", 0)
+    def attempts(r, model_id):
+        return sum(v for k, v in r["calls"].items() if k.startswith(model_id + ":"))
+
+    # normal: 主モデルが正常なら別モデルへ切り替えない
+    r = run("normal", "fake/ok", "fake/blocked")
+    other_calls = attempts(r, BLOCKED_ID)
+    main_calls = attempts(r, OK_ID)
+    check("normal", "正常時は主モデルのみで完了し、別モデル(fallback)を呼ばない",
+          r["code"] == 0 and OK_TEXT in r["out"] and main_calls >= 1 and other_calls == 0,
+          f"exit={r['code']} main={main_calls} other={other_calls} calls={r['calls']}\n{r['out']}", r)
+
+    # fallback: 遮断時に small_model へ切り替える
+    r = run("fallback", "fake/blocked", "fake/ok")
+    blocked = r["calls"].get(BLOCKED_ID + ":main", 0)
     check("fallback", "遮断モデルは1回で諦め、設定済みの別モデル(small_model)で完了する",
-          code == 0 and OK_TEXT in out and blocked == 1 and calls.get("z-ai/glm-5.3-flash:main", 0) == 1,
-          f"exit={code} calls={calls}\n{out}")
+          r["code"] == 0 and OK_TEXT in r["out"] and blocked == 1 and r["calls"].get(OK_ID + ":main", 0) == 1,
+          f"exit={r['code']} calls={r['calls']}\n{r['out']}", r)
 
-    code, out, calls = run("env-first", "fake/blocked", {"SENTE_FALLBACK_MODELS": "fake/ok"})
+    # env-first: SENTE_FALLBACK_MODELS で代わりのモデルを指定
+    r = run("env-first", "fake/blocked", "fake/blocked", {"SENTE_FALLBACK_MODELS": "fake/ok"})
     check("env-first", "SENTE_FALLBACK_MODELS で代わりのモデルを指定できる",
-          code == 0 and OK_TEXT in out and calls.get("z-ai/glm-5.3-flash:main", 0) == 1,
-          f"exit={code} calls={calls}\n{out}")
+          r["code"] == 0 and OK_TEXT in r["out"] and r["calls"].get(OK_ID + ":main", 0) == 1,
+          f"exit={r['code']} calls={r['calls']}\n{r['out']}", r)
 
-    code, out, calls = run("no-fallback", "fake/blocked")
-    blocked = calls.get("anthropic/claude-sonnet-5:main", 0)
+    # no-fallback: 代わりが無ければ同モデルの再送連打をせず止まる
+    r = run("no-fallback", "fake/blocked", "fake/blocked")
+    blocked = r["calls"].get(BLOCKED_ID + ":main", 0)
     # 代わりが無いときは従来どおり自動再開(5回)だけ。ストリーム内の再送(各5回)はしない → 計6回。
     check("no-fallback", "代わりが無ければ同モデルの再送連打をせず止まる(1+自動再開5回=6回)",
-          OK_TEXT not in out and blocked == 6, f"exit={code} calls={calls}\n{out}")
+          OK_TEXT not in r["out"] and blocked == 6, f"exit={r['code']} calls={r['calls']}\n{r['out']}", r)
 
     server.shutdown()
+
+    # ---- per-case summary: seconds (monotonic), all HTTP POSTs, per-model attempts ----
+    print("\ncase            secs   posts  attempts(per model)   result")
+    for s in stats:
+        per = ", ".join(f"{k}={v}" for k, v in sorted(s["calls"].items())) or "-"
+        print(f"{s['name']:<14} {s['seconds']:6.2f} {s['posts']:6d}  {per:<22} {'PASS' if s['ok'] else 'FAIL'}")
+
+    passed = sum(1 for _, ok in results if ok)
+    total = len(results)
+    print(f"\nsuccess rate: {passed}/{total} = {100.0 * passed / total:.0f}%")
+    print("cost: fixture 0 JPY (loopback fake server, models declare cost 0/0) | real provider billing: unmeasured")
+    print("scope: routing/fallback only — does not verify inference quality or reasoning difficulty")
+
     failed = [n for n, ok in results if not ok]
     if args.keep or failed:
         print(f"work dir: {root}")
     else:
         shutil.rmtree(root, ignore_errors=True)
-    print(f"{len(results) - len(failed)}/{len(results)} passed")
     sys.exit(1 if failed else 0)
 
 
