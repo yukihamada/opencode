@@ -44,11 +44,14 @@ type ReadRunStdinOptions = {
   stat?: () => Pick<fs.Stats, "isFIFO" | "isFile">
   readAll?: () => Promise<string>
   graceMs?: number
+  idleMs?: number
 }
 
 // `sente run "依頼"` を呼び出し元が閉じない標準入力(ソケット等)つきで起動すると、
 // EOF を待って永久に止まっていた。依頼が引数にあり、標準入力がパイプでもファイルでもない時は、
-// 短い猶予内にデータが来た場合だけ読み、来なければ読まずに進む。
+// EOF が来なくても、最初のデータを短い猶予(graceMs)だけ待ち、受信後は idleMs のあいだ
+// 新しいデータが来なければ受信済みの内容で進む。受信後の待ちを長めにするのは、
+// 少しずつ書き込む呼び出し元(Node の child_process はソケットで渡す)の入力を途中で切らないため。
 export async function readRunStdin(options: ReadRunStdinOptions): Promise<string | undefined> {
   const stdin = options.stdin ?? process.stdin
   const readAll = options.readAll ?? (() => Bun.stdin.text())
@@ -64,31 +67,29 @@ export async function readRunStdin(options: ReadRunStdinOptions): Promise<string
   if (stat.isFIFO() || stat.isFile()) return readAll()
 
   const graceMs = options.graceMs ?? 300
+  const idleMs = options.idleMs ?? 2000
   return new Promise<string | undefined>((resolve) => {
     const chunks: Buffer[] = []
     let done = false
-    const finish = (value: string | undefined) => {
+    const finish = () => {
       if (done) return
       done = true
       clearTimeout(timer)
       stdin.off("data", onData)
-      stdin.off("end", onEnd)
-      stdin.off("error", onError)
+      stdin.off("end", finish)
+      stdin.off("error", finish)
       stdin.pause()
-      resolve(value)
+      resolve(chunks.length ? Buffer.concat(chunks).toString("utf8") : undefined)
     }
     const onData = (chunk: Buffer | string) => {
-      clearTimeout(timer)
       chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk)
+      clearTimeout(timer)
+      timer = setTimeout(finish, idleMs)
     }
-    const onEnd = () => finish(chunks.length ? Buffer.concat(chunks).toString("utf8") : undefined)
-    const onError = () => finish(chunks.length ? Buffer.concat(chunks).toString("utf8") : undefined)
-    const timer = setTimeout(() => {
-      if (chunks.length === 0) finish(undefined)
-    }, graceMs)
+    let timer = setTimeout(finish, graceMs)
     stdin.on("data", onData)
-    stdin.on("end", onEnd)
-    stdin.on("error", onError)
+    stdin.on("end", finish)
+    stdin.on("error", finish)
     stdin.resume()
   })
 }

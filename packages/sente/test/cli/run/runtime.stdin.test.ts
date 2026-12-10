@@ -91,6 +91,25 @@ describe("run piped stdin", () => {
     expect(await readRunStdin({ hasMessage: true, stdin, stat: socket, readAll: never, graceMs: 50 })).toBe("piped text")
   })
 
+  test("returns received socket data even when the writer leaves stdin open", async () => {
+    const stdin = stream(false)
+    stdin.push("piped text")
+
+    expect(await readRunStdin({ hasMessage: true, stdin, stat: socket, readAll: never, graceMs: 50, idleMs: 100 })).toBe(
+      "piped text",
+    )
+  }, 1000)
+
+  test("keeps slow socket writes that pause longer than the initial grace", async () => {
+    const stdin = stream(false)
+    stdin.push("first ")
+    setTimeout(() => stdin.push("second"), 150)
+
+    expect(await readRunStdin({ hasMessage: true, stdin, stat: socket, readAll: never, graceMs: 50, idleMs: 400 })).toBe(
+      "first second",
+    )
+  }, 2000)
+
   test("keeps reading a pipe to the end when a message is given", async () => {
     expect(await readRunStdin({ hasMessage: true, stdin: stream(false), stat: fifo, readAll: async () => "from pipe" })).toBe(
       "from pipe",
