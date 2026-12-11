@@ -347,9 +347,10 @@ export const backend = {
   spawnLive: (helper: string, locale: string): ChildProcess =>
     nodeSpawn(helper, [locale], { stdio: ["pipe", "pipe", "ignore"] }),
   /// 録音中に他の音を小さくする(macOS)。
-  duck: (keep: number): mac.Duck | undefined =>
+  duck: async (keep: number): Promise<mac.Duck | undefined> =>
     process.platform === "darwin" && process.env.NODE_ENV !== "test" ? mac.duck(keep) : undefined,
-  restore: (state: mac.Duck | undefined) => (process.env.NODE_ENV === "test" ? undefined : mac.restore(state)),
+  restore: async (state: mac.Duck | undefined): Promise<void> =>
+    process.env.NODE_ENV === "test" ? undefined : mac.restore(state),
   gitBranch: (directory: string) => {
     try {
       const out = spawnSync("git", ["-C", directory, "branch", "--show-current"], { encoding: "utf8", timeout: 2000 })
@@ -507,11 +508,12 @@ export class Recording {
       })
     })
     this.timer = setInterval(() => this.tick(), 250)
-    this.startLive()
   }
 
   /// 端末内の音声認識に同じ音を流し、未確定の文字を受け取る。失敗しても録音には影響させない。
-  private startLive() {
+  /// 長押しと分かってから呼ぶ(ただの空白で音声認識の許可画面を出さない)。それまでの音も先に流す。
+  startLive() {
+    if (this.live || this.done || this.finishing) return
     if (!this.options.onLive) return voiceDebug("live: off")
     const helper = backend.liveHelper()
     voiceDebug(`live: helper=${helper ?? "none"}`)
@@ -544,6 +546,7 @@ export class Recording {
           }
         })
       })
+      for (const chunk of this.chunks) this.feedLive(chunk)
     } catch {
       this.live = undefined
     }
@@ -770,10 +773,12 @@ export class Recording {
           this.settle({
             type: "text",
             text: this.liveText,
-            warning: text(
-              "文字起こしに失敗したので、この Mac の音声認識の結果を入れました。確かめてから送ってください",
-              "Transcription failed, so this Mac's speech recognition result was inserted. Check it before sending",
-            ),
+            warning:
+              (failed instanceof RateLimited ? failed.message + "\n" : "") +
+              text(
+                "文字起こしできなかったので、この Mac の音声認識の結果を入れました。確かめてから送ってください",
+                "Transcription was unavailable, so this Mac's speech recognition result was inserted. Check it before sending",
+              ),
           }),
           this.result
         )
@@ -791,7 +796,13 @@ export class Recording {
 type Piece = { text: string } | { error: unknown }
 
 /// `/v status` の表示。
-export function describeVoice(settings: VoiceSettings, english: boolean, keyLabel: string, holdKey?: HoldKey) {
+export function describeVoice(
+  settings: VoiceSettings,
+  english: boolean,
+  keyLabel: string,
+  holdKey?: HoldKey,
+  mac: { duck: boolean; live: boolean } = { duck: false, live: false },
+) {
   const text = (ja: string, en: string) => (english ? en : ja)
   const how =
     settings.mode === "hold"
@@ -810,8 +821,9 @@ export function describeVoice(settings: VoiceSettings, english: boolean, keyLabe
     ...(process.platform === "darwin"
       ? [text("Ctrl+Space が入力ソースの切り替えに使われている Mac では、もう一方のキーを使ってください", "If macOS uses Ctrl+Space to switch input sources, use the other key")]
       : []),
-    ...(process.platform === "darwin"
-      ? [text("録音中は他の音を小さくし、話した言葉をこの Mac の中で認識して薄く表示します(確定は離した後)", "While recording, other sounds are turned down and your words show faintly, recognized on this Mac (final text after release)")]
+    ...(mac.duck ? [text("録音中は他の音を小さくします(voice.duck: false で無効)", "Other sounds are turned down while recording (voice.duck: false to disable)")] : []),
+    ...(mac.live
+      ? [text("話した言葉をこの Mac の中で認識して薄く表示します。確定の文字は離した後に入ります(voice.live: false で無効)", "Your words show faintly while you speak, recognized on this Mac; the final text comes after release (voice.live: false to disable)")]
       : []),
     text(`自動送信: ${settings.autoSubmit ? "ON" : "OFF"}(/v auto on|off)`, `Auto-submit: ${settings.autoSubmit ? "on" : "off"} (/v auto on|off)`),
     privacyNotice(english),

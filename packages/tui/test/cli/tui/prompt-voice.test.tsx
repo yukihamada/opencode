@@ -1140,8 +1140,8 @@ test("live: if transcription fails, the on-device text is inserted with a warnin
 test("other sounds are turned down only while recording, never for a plain space", async () => {
   fakeVoice()
   const calls: string[] = []
-  backend.duck = (keep) => (calls.push(`duck ${keep}`), { original: 50, ducked: 15 })
-  backend.restore = (state) => void calls.push(`restore ${state?.original}`)
+  backend.duck = async (keep) => (calls.push(`duck ${keep}`), { original: 50, ducked: 15 })
+  backend.restore = async (state) => void calls.push(`restore ${state?.original}`)
   const s = await setup()
   try {
     // ただの空白: 先に録音は始まるが、音量は触らない。
@@ -1170,8 +1170,8 @@ test("other sounds are turned down only while recording, never for a plain space
 test("Esc while recording also restores the volume", async () => {
   fakeVoice()
   const calls: string[] = []
-  backend.duck = () => (calls.push("duck"), { original: 40, ducked: 12 })
-  backend.restore = () => void calls.push("restore")
+  backend.duck = async () => (calls.push("duck"), { original: 40, ducked: 12 })
+  backend.restore = async () => void calls.push("restore")
   const s = await setup()
   try {
     s.emit(key("space", "press", "kitty", { ctrl: true }))
@@ -1187,12 +1187,103 @@ test("Esc while recording also restores the volume", async () => {
 test("voice.duck=false leaves the volume alone", async () => {
   fakeVoice()
   const keeps: number[] = []
-  backend.duck = (keep) => (keeps.push(keep), undefined)
+  backend.duck = async (keep) => (keeps.push(keep), undefined)
   const s = await setup(undefined, { voice: { duck: false } })
   try {
     s.emit(key("space", "press", "kitty", { ctrl: true }))
     await waitRecording(s)
-    expect(keeps).toEqual([1])
+    expect(keeps).toEqual([])
+  } finally {
+    await teardown(s)
+  }
+})
+
+
+test("mid-sentence: two deliberate spaces a moment apart stay two spaces and never open the mic", async () => {
+  const voice = fakeVoice()
+  const s = await setup()
+  try {
+    await s.app.mockInput.typeText("fix")
+    await s.app.renderOnce()
+    s.emit(key("space", "press", "raw"))
+    await Bun.sleep(450)
+    s.emit(key("space", "press", "raw"))
+    await Bun.sleep(600)
+    await s.app.renderOnce()
+    expect(s.prompt.current.input).toBe("fix  ")
+    expect(voice.spawned).toBe(0)
+  } finally {
+    await teardown(s)
+  }
+})
+
+test("mid-sentence (kitty): a 300 ms space is still a space; only a longer hold records", async () => {
+  const voice = fakeVoice()
+  const s = await setup()
+  try {
+    await s.app.mockInput.typeText("fix")
+    await s.app.renderOnce()
+    s.emit(key("space", "press", "kitty"))
+    await Bun.sleep(300)
+    s.emit(key("space", "release", "kitty"))
+    await Bun.sleep(100)
+    await s.app.renderOnce()
+    expect(s.prompt.current.input).toBe("fix ")
+    expect(voice.spawned).toBe(0)
+  } finally {
+    await teardown(s)
+  }
+})
+
+test("mid-sentence: if nothing is heard, the space removed for the hold comes back", async () => {
+  fakeVoice("")
+  backend.fetch = async () => Response.json({ ok: true, text: "" })
+  const s = await setup()
+  try {
+    await s.app.mockInput.typeText("fix the")
+    await s.app.renderOnce()
+    s.emit(key("space", "press", "kitty"))
+    await waitRecording(s)
+    expect(s.prompt.current.input).toBe("fix the")
+    await Bun.sleep(200)
+    s.emit(key("space", "release", "kitty"))
+    await wait(() => s.prompt.current.input === "fix the ", 4000)
+  } finally {
+    await teardown(s)
+  }
+})
+
+test("Esc on a mid-sentence hold puts the space back", async () => {
+  fakeVoice()
+  const s = await setup()
+  try {
+    await s.app.mockInput.typeText("fix the")
+    await s.app.renderOnce()
+    s.emit(key("space", "press", "kitty"))
+    await waitRecording(s)
+    s.emit(key("escape", "press", "kitty"))
+    await wait(() => s.prompt.current.input === "fix the ")
+  } finally {
+    await teardown(s)
+  }
+})
+
+test("live recognition starts only once a hold is confirmed, never for a plain space", async () => {
+  fakeVoice()
+  const live = fakeLive(["テスト"])
+  const s = await setup()
+  try {
+    s.emit(key("space", "press", "kitty"))
+    await Bun.sleep(40)
+    s.emit(key("space", "release", "kitty"))
+    await Bun.sleep(100)
+    expect(live.spawned).toBe(0)
+    s.prompt.reset()
+    await s.app.renderOnce()
+    s.emit(key("space", "press", "kitty"))
+    await waitRecording(s)
+    expect(live.spawned).toBe(1)
+    s.emit(key("space", "release", "kitty"))
   } finally {
     await teardown(s)
   }

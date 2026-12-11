@@ -75,7 +75,7 @@ import {
   type VoiceCommand,
   type VoiceSettings,
 } from "../../util/dictation"
-import { prepareLiveHelper, prepareVoiceMac, type Duck } from "../../util/dictation-mac"
+import { liveReady, prepareLiveHelper, prepareVoiceMac, type Duck } from "../../util/dictation-mac"
 import { stopSpeaking } from "../../util/voice"
 import { spendLabel, startOfDay, todayCost, turnCostWithSubagents } from "../../util/spend"
 import { btwText, parseBtwCommand } from "../../util/btw"
@@ -950,6 +950,7 @@ export function Prompt(props: PromptProps) {
     { phase: "recording" | "transcribing"; source: VoiceSource; level: number; elapsed: number; partial?: string; live?: string } | undefined
   >()
   const VOICE_KITTY_HOLD_MS = 200
+  const VOICE_KITTY_HOLD_MID_MS = 400
   // キーリピートが始まるまでの待ち時間。macOS の設定(リピート入力認識までの時間)+余裕。読めなければ 650ms。
   const voiceDoubleTapMs = () => Math.min(300, Math.max(60, (dictationBackend.keyRepeatDelayMs() ?? 400) * 0.8))
   const voiceRepeatWait = () => Math.min(2500, Math.max(650, (dictationBackend.keyRepeatDelayMs() ?? 400) + 250))
@@ -959,14 +960,28 @@ export function Prompt(props: PromptProps) {
   let voiceSilentCancel = false
   let voiceFinishSubmit: boolean | undefined
   // after: 空白を入れた直後の入力欄(長押しと分かった時、そのままなら空白を取り除く)。
-  type VoicePending = { kitty: boolean; char: string; timer: ReturnType<typeof setTimeout>; after?: { text: string; cursor: number } }
+  // midText: 文の途中で押した。誤判定で文を変えないよう、長押しの判定を厳しくする。
+  type VoicePending = {
+    kitty: boolean
+    char: string
+    timer: ReturnType<typeof setTimeout>
+    after?: { text: string; cursor: number }
+    midText?: boolean
+    // 文の途中(kitty 以外): リピートらしい2回目を受けた時刻と、そのために飲み込んだ空白の数。
+    repeatAt?: number
+    swallowed?: number
+  }
   let voicePending: VoicePending | undefined
   let voiceSwallow: { kitty: boolean } | undefined
   let voiceLastSpace = 0
   let voiceRepeatGap = 0
   let voiceReleaseTimer: ReturnType<typeof setInterval> | undefined
   let voiceDisposed = false
-  let voiceDuck: Duck | undefined
+  // 下げた音量の記録(下げ終わる前に止めても戻せるよう、Promise のまま持つ)。
+  let voiceDuck: Promise<Duck | undefined> | undefined
+  let voiceDuckState: Duck | undefined
+  // 長押しと分かって取り除いた空白。聞き取れなかった・取り消した時は元に戻す(文を勝手に変えない)。
+  let voiceRemovedSpace: { char: string; text: string; cursor: number } | undefined
   // 他の音を残す割合。false なら下げない。
   const voiceDuckKeep = () => {
     const value = tuiConfig.voice?.duck
@@ -974,10 +989,11 @@ export function Prompt(props: PromptProps) {
     if (typeof value === "number" && Number.isFinite(value)) return Math.max(0, Math.min(1, value))
     return 0.3
   }
-  prepareVoiceMac(() => voiceDuck)
+  onCleanup(prepareVoiceMac(() => voiceDuckState))
   createEffect(() => {
-    // 音声入力が有効なら、未確定表示の補助プログラムを裏で用意しておく(macOS・初回だけ数秒)。
-    if (voiceSettings().enabled && tuiConfig.voice?.live !== false && process.env.NODE_ENV !== "test") void prepareLiveHelper()
+    // 同意済みで有効なら、未確定表示の補助プログラムを裏で用意しておく(macOS・初回だけ約1秒)。
+    if (voiceSettings().enabled && voiceConsented() && tuiConfig.voice?.live !== false && process.env.NODE_ENV !== "test")
+      void prepareLiveHelper()
   })
 
   function english() {
@@ -1072,9 +1088,12 @@ export function Prompt(props: PromptProps) {
         if (ui) setVoiceUi({ ...ui, live })
       },
       onStop: () => {
-        const state = voiceDuck
+        const pending = voiceDuck
         voiceDuck = undefined
-        dictationBackend.restore(state)
+        void pending?.then((state) => {
+          voiceDuckState = undefined
+          return dictationBackend.restore(state)
+        })
       },
       onAutoStop: () => {
         clearInterval(voiceReleaseTimer)
@@ -1100,7 +1119,10 @@ export function Prompt(props: PromptProps) {
     // Sente の声(KOE)が読み上げ中なら止める。自分の声だけを拾うため。
     if (process.env.NODE_ENV !== "test") stopSpeaking()
     // 録音中は他の音(音楽・動画)を小さくする。止めた時に戻す。
-    if (!voiceDuck) voiceDuck = dictationBackend.duck(voiceDuckKeep())
+    if (!voiceDuck && voiceDuckKeep() < 1)
+      voiceDuck = dictationBackend.duck(voiceDuckKeep()).then((state) => (voiceDuckState = state))
+    // 話しながらの未確定表示(長押しと分かってから端末内の音声認識を始める)。
+    if (tuiConfig.voice?.live !== false) voiceRecording.startLive()
     // 長押しと分かる前(先行録音中)に文字になった分も見せる。
     const live = tuiConfig.voice?.live === false ? undefined : voiceRecording.liveSoFar || undefined
     setVoiceUi({ phase: "recording", source: voiceSource ?? "toggle", level: 0, elapsed: 0, live })
@@ -1118,8 +1140,16 @@ export function Prompt(props: PromptProps) {
       text("音声入力を使いますか", "Use voice input?"),
       privacyNotice(english()) +
         text(
-          "\n\n長押しを見分けるため、空欄で Space を押した瞬間にマイクを開きます(文の途中では長押しと分かってから開きます)。ただの空白だった時は送らずに捨てます。\nEnter で使い始めます。",
-          "\n\nTo detect a hold, the microphone opens as soon as you press Space on an empty prompt (mid-sentence, only once a hold is detected). A plain space is discarded, never sent. Press Enter to enable.",
+          "\n\n長押しを見分けるため、空欄で Space を押した瞬間にマイクを開きます(文の途中では長押しと分かってから開きます)。ただの空白だった時は送らずに捨てます。" +
+            (process.platform === "darwin"
+              ? "\nMac では録音中に他の音を小さくし、話している言葉を Mac の音声認識(この Mac の中だけで処理)で薄く表示します。初回は macOS が音声認識の許可を聞くことがあります。"
+              : "") +
+            "\nEnter で使い始めます。",
+          "\n\nTo detect a hold, the microphone opens as soon as you press Space on an empty prompt (mid-sentence, only once a hold is detected). A plain space is discarded, never sent." +
+            (process.platform === "darwin"
+              ? "\nOn a Mac, other sounds are turned down while recording, and your words show faintly using the Mac's on-device speech recognition. macOS may ask for Speech Recognition permission the first time."
+              : "") +
+            " Press Enter to enable.",
         ),
       // DialogConfirm の label は「やめる」側のボタン名。
       text("使わない", "Not now"),
@@ -1222,6 +1252,11 @@ export function Prompt(props: PromptProps) {
     setVoiceUi(undefined)
     if (voiceDisposed) return
     const text = (ja: string, en: string) => (english() ? en : ja)
+    const removed = voiceRemovedSpace
+    voiceRemovedSpace = undefined
+    // 文字が入らなかった時は、長押しの判定で取り除いた空白を戻す。
+    if (result.type !== "text" && removed && input && !input.isDestroyed)
+      if (input.plainText === removed.text && input.cursorOffset === removed.cursor) input.insertText(removed.char)
     if (result.type === "cancelled") {
       if (!silent)
         toast.show({ title: "🎤", message: text("音声入力を取り消しました", "Voice input cancelled"), variant: "info", duration: 2000 })
@@ -1254,6 +1289,16 @@ export function Prompt(props: PromptProps) {
     clearTimeout(pending.timer)
     voicePending = undefined
     if (voiceRecording && !voiceConfirmed) cancelVoice(true)
+    // 長押しかを見極める間に飲み込んだ空白は、打った分だけ入れる。
+    if (pending.swallowed && pending.char && input && !input.isDestroyed) input.insertText(pending.char.repeat(pending.swallowed))
+  }
+
+  // 録音を始められなかった(同意の確認を出した等)時、取り除いた空白を戻す。
+  function restoreRemovedSpace() {
+    const removed = voiceRemovedSpace
+    voiceRemovedSpace = undefined
+    if (!removed || !input || input.isDestroyed) return
+    if (input.plainText === removed.text && input.cursorOffset === removed.cursor) input.insertText(removed.char)
   }
 
   // 長押しと分かった時、押した時に入れておいた空白を取り除く。入れた直後から入力欄が変わっていなければ
@@ -1263,6 +1308,8 @@ export function Prompt(props: PromptProps) {
     if (input.plainText !== pending.after.text || input.cursorOffset !== pending.after.cursor) return
     input.deleteCharBackward()
     if (input.plainText !== store.prompt.input) setStore("prompt", "input", input.plainText)
+    // 文の途中だけ覚えておく(空欄から始めた長押しを取り消した時は、空欄のままでよい)。
+    if (pending.midText) voiceRemovedSpace = { char: pending.char, text: input.plainText, cursor: input.cursorOffset }
   }
 
   // キーリピートが途切れたら「離した」とみなす(kitty 以外の端末の長押し)。
@@ -1366,9 +1413,20 @@ export function Prompt(props: PromptProps) {
         consume(event)
         if (voicePending.kitty) return
         // キーリピートは「リピート開始までの時間」より前には来ない。それより速い2回目は素早い2連打。
-        if (now - voiceLastSpace < voiceDoubleTapMs()) {
+        if (voicePending.repeatAt === undefined && now - voiceLastSpace < voiceDoubleTapMs()) {
           resolvePendingAsTap()
           if (char && input && !input.isDestroyed) input.insertText(char)
+          return
+        }
+        // 文の途中は、間を空けた2回の空白(字下げ等)を長押しと取り違えないよう、
+        // キーリピートらしい速さ(150ms 以内)でもう1回来るまで待つ。
+        if (voicePending.midText && (voicePending.repeatAt === undefined || now - voicePending.repeatAt > 150)) {
+          voicePending.repeatAt = now
+          voicePending.swallowed = (voicePending.swallowed ?? 0) + 1
+          voiceLastSpace = now
+          // 次が来なければただの空白として入れる。
+          clearTimeout(voicePending.timer)
+          voicePending.timer = setTimeout(() => resolvePendingAsTap(), 200)
           return
         }
         // kitty 以外: 2回目のスペース(=キーリピート)が来たら長押し。
@@ -1378,7 +1436,7 @@ export function Prompt(props: PromptProps) {
         voiceLastSpace = now
         voiceRepeatGap = 0
         if (voiceRecording) confirmVoice()
-        else startVoice("hold")
+        else if (!startVoice("hold")) restoreRemovedSpace()
         if (voiceRecording) watchRepeatRelease()
         return
       }
@@ -1389,6 +1447,8 @@ export function Prompt(props: PromptProps) {
 
     const hold = voiceSettings().mode === "hold"
     if (release || !space || !plain || !voiceSettings().enabled || !voiceCanStart(hold || !!voiceHoldKey())) return
+    // 文字を選んでいる時の Space は「選んだ所を空白にする」普通の操作に任せる。
+    if (!voiceHoldKey() && input.hasSelection()) return
     consume(event)
     if (repeat) return
     voiceLastSpace = now
@@ -1401,23 +1461,26 @@ export function Prompt(props: PromptProps) {
     voiceLastKitty = kitty
     // 空欄なら話し始めを落とさないよう裏で録音を始める。文の途中は文章を打つたびにマイクを開かないよう、
     // 長押しと分かってから始める(Claude Code と同じ)。
-    if (voicePromptEmpty()) startVoice("hold", false)
+    const midText = !voicePromptEmpty()
+    if (!midText) startVoice("hold", false)
     // 空白はすぐに入れる(長押しを使わない人の入力を遅らせない)。長押しと分かったら取り除く。
     if (char && input && !input.isDestroyed) input.insertText(char)
     const pending: VoicePending = {
       kitty,
       char,
       after: char && input && !input.isDestroyed ? { text: input.plainText, cursor: input.cursorOffset } : undefined,
+      midText,
       timer: setTimeout(
         () => {
           if (!kitty) return resolvePendingAsTap()
           voicePending = undefined
           removePendingChar(pending)
-          if (!voiceCanStart(true)) return cancelVoice(true)
+          if (!voiceCanStart(true)) return (cancelVoice(true), restoreRemovedSpace())
           if (voiceRecording) confirmVoice()
-          else startVoice("hold")
+          else if (!startVoice("hold")) restoreRemovedSpace()
         },
-        kitty ? VOICE_KITTY_HOLD_MS : voiceRepeatWait(),
+        // 文の途中は少し長めに押した時だけ長押しにする(打鍵中の長めの Space で録音しない)。
+        kitty ? (midText ? VOICE_KITTY_HOLD_MID_MS : VOICE_KITTY_HOLD_MS) : voiceRepeatWait(),
       ),
     }
     voicePending = pending
@@ -1504,7 +1567,10 @@ export function Prompt(props: PromptProps) {
       return
     }
     if (command.type === "status") {
-      void DialogAlert.show(dialog, text("音声入力", "Voice input"), describeVoice(voiceSettings(), english(), voiceKeyLabel(), voiceHoldKey()))
+      void DialogAlert.show(dialog, text("音声入力", "Voice input"), describeVoice(voiceSettings(), english(), voiceKeyLabel(), voiceHoldKey(), {
+          duck: process.platform === "darwin" && voiceDuckKeep() < 1,
+          live: tuiConfig.voice?.live !== false && liveReady(),
+        }))
       return
     }
     if (command.type === "set") {

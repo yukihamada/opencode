@@ -538,27 +538,39 @@ test("the rate limit message follows the server's reason (count, 10-minute or da
 
 import { duck as macDuck, restore as macRestore, liveLocale } from "../../src/util/dictation-mac"
 
-test("duck lowers to the kept share and restore puts it back only if untouched", () => {
+test("duck lowers to the kept share and restore puts it back only if untouched (±1 allowed)", async () => {
   let level: number | undefined = 60
-  const io = { get: () => level, set: (value: number) => void (level = value) }
-  const state = macDuck(0.3, io)
+  const io = { get: async () => level, set: async (value: number) => void (level = value) }
+  const state = await macDuck(0.3, io, false)
   expect(state).toEqual({ original: 60, ducked: 18 })
   expect(level).toBe(18)
-  macRestore(state, io)
+  // 読み戻しが丸めで1ずれても戻す。
+  level = 17
+  await macRestore(state, io)
   expect(level).toBe(60)
   // 録音中に本人が音量を変えたら、その値を残す。
-  const again = macDuck(0.3, io)
+  const again = await macDuck(0.3, io, false)
   level = 35
-  macRestore(again, io)
+  await macRestore(again, io)
   expect(level).toBe(35)
   // 消音中・読めない時・下げる必要がない時は何もしない。
   level = undefined
-  expect(macDuck(0.3, io)).toBeUndefined()
+  expect(await macDuck(0.3, io, false)).toBeUndefined()
   level = 0
-  expect(macDuck(0.3, io)).toBeUndefined()
+  expect(await macDuck(0.3, io, false)).toBeUndefined()
   level = 50
-  expect(macDuck(1, io)).toBeUndefined()
+  expect(await macDuck(1, io, false)).toBeUndefined()
   expect(level).toBe(50)
+})
+
+test("duck records the value actually read back after setting it", async () => {
+  let level = 44
+  // 設定した値と読み戻す値がずれる機器(13 を設定すると 12 と読める)。
+  const io = { get: async () => level, set: async (value: number) => void (level = value === 13 ? 12 : value) }
+  const state = await macDuck(0.3, io, false)
+  expect(state).toEqual({ original: 44, ducked: 12 })
+  await macRestore(state, io)
+  expect(level).toBe(44)
 })
 
 test("liveLocale maps transcription codes to speech recognition locales", () => {

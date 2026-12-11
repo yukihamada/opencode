@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 
@@ -44,8 +44,13 @@ func start() {
     }
     if let e = error { emit(["error": e.localizedDescription]); exit(4) }
   }
-  lock.lock(); started = true; let queued = pending; pending = []; let over = ended; lock.unlock()
-  for buffer in queued { request.append(buffer) }
+  // ためていた音を、後から届く音より先に入れる(順番を崩さないよう鍵を持ったまま)。
+  lock.lock()
+  for buffer in pending { request.append(buffer) }
+  pending = []
+  started = true
+  let over = ended
+  lock.unlock()
   if over { request.endAudio() }
 }
 SFSpeechRecognizer.requestAuthorization { status in
@@ -66,7 +71,8 @@ DispatchQueue.global().async {
     buffer.frameLength = frames
     data.withUnsafeBytes { raw in memcpy(buffer.int16ChannelData![0], raw.baseAddress!, Int(frames) * 2) }
     lock.lock()
-    if started { lock.unlock(); request.append(buffer) } else { pending.append(buffer); lock.unlock() }
+    if started { request.append(buffer) } else { pending.append(buffer) }
+    lock.unlock()
   }
   lock.lock(); ended = true; let ready = started; lock.unlock()
   if ready { request.endAudio() }
@@ -110,12 +116,32 @@ export function liveHelper(): string | undefined {
   return undefined
 }
 
+/// 補助プログラムが用意できているか(作り始めはしない)。
+export function liveReady() {
+  return process.platform === "darwin" && process.env.SENTE_VOICE_LIVE !== "0" && existsSync(liveHelperPath())
+}
+
+/// 開発ツール(Command Line Tools / Xcode)が入っているか。入っていない時に xcrun を呼ぶと
+/// 「インストールしますか」の画面が出るので、先に xcode-select -p で確かめる(画面は出ない)。
+function hasDeveloperTools() {
+  try {
+    return spawnSync("/usr/bin/xcode-select", ["-p"], { stdio: "ignore", timeout: 2000 }).status === 0
+  } catch {
+    return false
+  }
+}
+
 /// 補助プログラムを作る(1回だけ・裏で)。swiftc がない・失敗した時は undefined。
 export function prepareLiveHelper(): Promise<string | undefined> {
-  if (process.platform !== "darwin" || failed) return Promise.resolve(undefined)
+  if (process.platform !== "darwin" || failed || process.env.SENTE_VOICE_LIVE === "0") return Promise.resolve(undefined)
   const target = liveHelperPath()
   if (existsSync(target)) return Promise.resolve(target)
   if (building) return building
+  // 前に作れなかった(同じ版)なら毎回は試さない。
+  if (existsSync(`${target}.failed`) || !hasDeveloperTools()) {
+    failed = true
+    return Promise.resolve(undefined)
+  }
   building = new Promise((resolve) => {
     try {
       const work = path.join(dataDir(), `.build-${process.pid}`)
@@ -139,7 +165,12 @@ export function prepareLiveHelper(): Promise<string | undefined> {
           if (ok && existsSync(out)) renameSync(out, target)
         } catch {}
         rmSync(work, { recursive: true, force: true })
-        if (!existsSync(target)) failed = true
+        if (!existsSync(target)) {
+          failed = true
+          try {
+            writeFileSync(`${target}.failed`, "")
+          } catch {}
+        } else removeOldHelpers(target)
         building = undefined
         resolve(existsSync(target) ? target : undefined)
       }
@@ -150,6 +181,14 @@ export function prepareLiveHelper(): Promise<string | undefined> {
     }
   })
   return building
+}
+
+/// 版が変わって使わなくなった補助プログラムを消す。
+function removeOldHelpers(keep: string) {
+  try {
+    for (const name of readdirSync(dataDir()))
+      if (name.startsWith("sente-live-dictation-") && path.join(dataDir(), name) !== keep) rmSync(path.join(dataDir(), name), { force: true })
+  } catch {}
 }
 
 /// 文字起こしの2文字コードを端末の音声認識のロケールにする。不明なら ""(端末の言語)。
@@ -163,81 +202,167 @@ export function liveLocale(code: string | undefined) {
 }
 
 // ---- 録音中に他の音を小さくする ----
+// 音量の読み書きは osascript(約0.1秒)なので、キー操作を止めないよう非同期で行う。
+// Sente が落ちても・端末を閉じても戻るよう、下げた時に小さな見張り役(sh)を切り離して起動する。
+// 見張り役は Sente のプロセスが消えたら音量を戻して終わり、普通に戻した時は Sente が止める。
 
-const DUCK_FILE = () => path.join(stateDir(), "voice-duck.json")
+const DUCK_FILE = (pid = process.pid) => path.join(stateDir(), `voice-duck-${pid}.json`)
+const GET_VOLUME = 'set s to get volume settings\nif output muted of s then return "muted"\nreturn output volume of s'
 
-function osascript(script: string) {
+function osascriptAsync(script: string): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    try {
+      const proc = spawn("/usr/bin/osascript", ["-e", script], { stdio: ["ignore", "pipe", "ignore"] })
+      let out = ""
+      const timer = setTimeout(() => proc.kill("SIGKILL"), 3000)
+      proc.stdout?.on("data", (data: Buffer) => (out += data.toString()))
+      proc.on("error", () => (clearTimeout(timer), resolve(undefined)))
+      proc.on("close", (code) => (clearTimeout(timer), resolve(code === 0 ? out.trim() : undefined)))
+    } catch {
+      resolve(undefined)
+    }
+  })
+}
+
+function parseVolume(out: string | undefined) {
+  const value = Number(out)
+  return out && out !== "muted" && Number.isFinite(value) ? value : undefined
+}
+
+export type VolumeIO = { get(): Promise<number | undefined>; set(value: number): Promise<void> }
+
+export const volume: VolumeIO = {
+  /// 出力音量(0〜100)。消音中・読めない時は undefined。
+  get: async () => parseVolume(await osascriptAsync(GET_VOLUME)),
+  set: async (value: number) => {
+    await osascriptAsync(`set volume output volume ${Math.max(0, Math.min(100, Math.round(value)))}`)
+  },
+}
+
+export type Duck = { original: number; ducked: number; guard?: number }
+
+// 下げた値として読み戻した値は、内部の小数の丸めで ±1 ずれることがある。
+const SAME = (a: number | undefined, b: number) => a !== undefined && Math.abs(a - b) <= 1
+
+function alive(pid: number) {
   try {
-    const out = spawnSync("/usr/bin/osascript", ["-e", script], { encoding: "utf8", timeout: 2000 })
-    return out.status === 0 ? out.stdout.trim() : undefined
-  } catch {
-    return undefined
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM"
   }
 }
 
-export const volume = {
-  /// 出力音量(0〜100)。消音中・読めない時は undefined。
-  get(): number | undefined {
-    const out = osascript("set s to get volume settings\nif output muted of s then return \"muted\"\nreturn output volume of s")
-    const value = Number(out)
-    return out && out !== "muted" && Number.isFinite(value) ? value : undefined
-  },
-  set(value: number) {
-    osascript(`set volume output volume ${Math.max(0, Math.min(100, Math.round(value)))}`)
-  },
+function otherDucking() {
+  try {
+    return readdirSync(stateDir()).some((name) => {
+      const match = /^voice-duck-(\d+)\.json$/.exec(name)
+      return !!match && Number(match[1]) !== process.pid && alive(Number(match[1]))
+    })
+  } catch {
+    return false
+  }
 }
 
-export type Duck = { original: number; ducked: number }
-
 /// 音量を keep 倍に下げる(下げた時の記録を返す)。下げる必要がない・できない時は undefined。
-export function duck(keep: number, io = volume): Duck | undefined {
-  if (keep >= 1) return undefined
-  const original = io.get()
+/// 別の Sente が下げている最中なら重ねて下げない(元の音量を取り違えないため)。
+export async function duck(keep: number, io: VolumeIO = volume, guard = true): Promise<Duck | undefined> {
+  if (keep >= 1 || (guard && otherDucking())) return undefined
+  const original = await io.get()
   if (original === undefined) return undefined
-  const ducked = Math.round(original * Math.max(0, keep))
-  if (ducked >= original) return undefined
-  io.set(ducked)
-  // 途中で落ちても次に起動した時に戻せるよう、元の音量を残す。
-  if (process.env.NODE_ENV !== "test") try {
-    mkdirSync(stateDir(), { recursive: true, mode: 0o700 })
-    writeFileSync(DUCK_FILE(), JSON.stringify({ original, ducked }), { mode: 0o600 })
-  } catch {}
-  return { original, ducked }
+  const target = Math.round(original * Math.max(0, keep))
+  if (target >= original) return undefined
+  await io.set(target)
+  const ducked = (await io.get()) ?? target
+  const state: Duck = { original, ducked }
+  if (guard && process.env.NODE_ENV !== "test") {
+    try {
+      mkdirSync(stateDir(), { recursive: true, mode: 0o700 })
+      writeFileSync(DUCK_FILE(), JSON.stringify(state), { mode: 0o600 })
+      state.guard = startGuard(state)
+    } catch {}
+  }
+  return state
+}
+
+/// Sente が消えたら音量を戻す見張り役。
+function startGuard(state: Duck) {
+  const file = DUCK_FILE()
+  const script = [
+    `while kill -0 ${process.pid} 2>/dev/null; do sleep 1; done`,
+    `[ -f '${file}' ] || exit 0`,
+    `now=$(/usr/bin/osascript -e 'output volume of (get volume settings)' 2>/dev/null)`,
+    `d=$((now - ${state.ducked}))`,
+    `if [ "$d" -ge -1 ] && [ "$d" -le 1 ]; then /usr/bin/osascript -e 'set volume output volume ${state.original}'; fi`,
+    `rm -f '${file}'`,
+  ].join("\n")
+  const proc = spawn("/bin/sh", ["-c", script], { detached: true, stdio: "ignore" })
+  proc.unref()
+  return proc.pid
 }
 
 /// 元の音量に戻す。下げた後に本人が音量を変えていたら、その値を尊重して触らない。
-export function restore(state: Duck | undefined, io = volume) {
+export async function restore(state: Duck | undefined, io: VolumeIO = volume) {
   if (!state) return
+  if (state.guard)
+    try {
+      process.kill(state.guard, "SIGKILL")
+    } catch {}
   if (process.env.NODE_ENV !== "test")
     try {
       rmSync(DUCK_FILE(), { force: true })
     } catch {}
-  const now = io.get()
-  if (now === state.ducked) io.set(state.original)
+  if (SAME(await io.get(), state.ducked)) await io.set(state.original)
 }
 
-/// 前回の録音中に Sente が落ちて音量が下がったままなら戻す。
-export function recoverDuck(io = volume) {
-  if (process.platform !== "darwin") return
+/// 終了時(同期)。見張り役も後から戻すが、すぐ戻せる時はここで戻す。
+export function restoreSync(state: Duck | undefined) {
+  if (!state) return
   try {
-    const saved = JSON.parse(readFileSync(DUCK_FILE(), "utf8")) as Partial<Duck>
-    if (typeof saved.original === "number" && typeof saved.ducked === "number")
-      restore({ original: saved.original, ducked: saved.ducked }, io)
-    else rmSync(DUCK_FILE(), { force: true })
+    const now = parseVolume(spawnSync("/usr/bin/osascript", ["-e", GET_VOLUME], { encoding: "utf8", timeout: 2000 }).stdout?.trim())
+    if (SAME(now, state.ducked)) spawnSync("/usr/bin/osascript", ["-e", `set volume output volume ${state.original}`], { timeout: 2000 })
+    rmSync(DUCK_FILE(), { force: true })
+    if (state.guard) process.kill(state.guard, "SIGKILL")
   } catch {}
+}
+
+/// 見張り役も動けずに音量が下がったままの記録(プロセスが消えた分)を片付けて戻す。
+export async function recoverDuck(io: VolumeIO = volume) {
+  if (process.platform !== "darwin") return
+  let names: string[] = []
+  try {
+    names = readdirSync(stateDir()).filter((name) => /^voice-duck-\d+\.json$/.test(name) || name === "voice-duck.json")
+  } catch {
+    return
+  }
+  for (const name of names) {
+    const pid = Number(/(\d+)/.exec(name)?.[1])
+    if (pid && alive(pid)) continue
+    const file = path.join(stateDir(), name)
+    try {
+      const saved = JSON.parse(readFileSync(file, "utf8")) as Partial<Duck>
+      rmSync(file, { force: true })
+      if (typeof saved.original === "number" && typeof saved.ducked === "number" && SAME(await io.get(), saved.ducked))
+        await io.set(saved.original)
+    } catch {
+      rmSync(file, { force: true })
+    }
+  }
 }
 
 const duckSources = new Set<() => Duck | undefined>()
 let exitHooked = false
 
-/// 入力欄ごとに1回呼ぶ。前回落ちた時の音量を戻し、終了時に下げたままにしない。
+/// 入力欄ごとに呼ぶ(戻り値で登録を外す)。前回の下げたままを戻し、終了時に下げたままにしない。
 export function prepareVoiceMac(current: () => Duck | undefined) {
-  if (process.platform !== "darwin" || process.env.NODE_ENV === "test") return
+  if (process.platform !== "darwin" || process.env.NODE_ENV === "test") return () => {}
   duckSources.add(current)
-  if (exitHooked) return
-  exitHooked = true
-  recoverDuck()
-  process.once("exit", () => {
-    for (const source of duckSources) restore(source())
-  })
+  if (!exitHooked) {
+    exitHooked = true
+    void recoverDuck()
+    process.once("exit", () => {
+      for (const source of duckSources) restoreSync(source())
+    })
+  }
+  return () => void duckSources.delete(current)
 }
