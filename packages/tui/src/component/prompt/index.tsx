@@ -957,7 +957,9 @@ export function Prompt(props: PromptProps) {
   let voiceConfirmed = false
   let voiceSilentCancel = false
   let voiceFinishSubmit: boolean | undefined
-  let voicePending: { kitty: boolean; char: string; timer: ReturnType<typeof setTimeout> } | undefined
+  // after: 空白を入れた直後の入力欄(長押しと分かった時、そのままなら空白を取り除く)。
+  type VoicePending = { kitty: boolean; char: string; timer: ReturnType<typeof setTimeout>; after?: { text: string; cursor: number } }
+  let voicePending: VoicePending | undefined
   let voiceSwallow: { kitty: boolean } | undefined
   let voiceLastSpace = 0
   let voiceRepeatGap = 0
@@ -980,13 +982,19 @@ export function Prompt(props: PromptProps) {
     )
   }
 
-  function voiceCanStart() {
+  // 入力欄そのものを見る(速く打つと store への反映が遅れ、文の途中でも空欄に見えることがある)。
+  function voicePromptEmpty() {
+    const value = input && !input.isDestroyed ? input.plainText : store.prompt.input
+    return value.trim() === "" && store.prompt.parts.length === 0
+  }
+
+  function voiceCanStart(allowText = !!voiceHoldKey()) {
     return (
       voiceCanToggle() &&
       input.focused &&
       !leader() &&
-      // Space 以外の長押しキーなら、入力欄に文字があっても始められる。
-      (!!voiceHoldKey() || (store.prompt.input.trim() === "" && store.prompt.parts.length === 0))
+      // 長押し(Claude Code と同じ)と Space 以外の長押しキーは、文の途中でも始められる。タップは空欄だけ。
+      (allowText || voicePromptEmpty())
     )
   }
 
@@ -1083,8 +1091,8 @@ export function Prompt(props: PromptProps) {
       text("音声入力を使いますか", "Use voice input?"),
       privacyNotice(english()) +
         text(
-          "\n\n長押しを見分けるため、空欄で Space を押した瞬間にマイクを開きます。ただの空白だった時は送らずに捨てます。\nEnter で使い始めます。",
-          "\n\nTo detect a hold, the microphone opens as soon as you press Space on an empty prompt (a plain space is discarded, never sent). Press Enter to enable.",
+          "\n\n長押しを見分けるため、空欄で Space を押した瞬間にマイクを開きます(文の途中では長押しと分かってから開きます)。ただの空白だった時は送らずに捨てます。\nEnter で使い始めます。",
+          "\n\nTo detect a hold, the microphone opens as soon as you press Space on an empty prompt (mid-sentence, only once a hold is detected). A plain space is discarded, never sent. Press Enter to enable.",
         ),
       // DialogConfirm の label は「やめる」側のボタン名。
       text("使わない", "Not now"),
@@ -1215,11 +1223,13 @@ export function Prompt(props: PromptProps) {
     if (voiceRecording && !voiceConfirmed) cancelVoice(true)
   }
 
-  // 長押しと分かった時、押した時に入れておいた空白を取り除く(入力欄は空欄から始まっている)。
-  function removePendingChar(pending: { char: string }) {
-    if (!pending.char || !input || input.isDestroyed || input.plainText !== pending.char) return
-    input.setText("")
-    setStore("prompt", { input: "", parts: [] })
+  // 長押しと分かった時、押した時に入れておいた空白を取り除く。入れた直後から入力欄が変わっていなければ
+  // (カーソルも同じ位置)、カーソルの手前の1文字がその空白なので1文字だけ消す。文の途中でも前後は残る。
+  function removePendingChar(pending: VoicePending) {
+    if (!pending.char || !pending.after || !input || input.isDestroyed) return
+    if (input.plainText !== pending.after.text || input.cursorOffset !== pending.after.cursor) return
+    input.deleteCharBackward()
+    if (input.plainText !== store.prompt.input) setStore("prompt", "input", input.plainText)
   }
 
   // キーリピートが途切れたら「離した」とみなす(kitty 以外の端末の長押し)。
@@ -1344,29 +1354,33 @@ export function Prompt(props: PromptProps) {
       return
     }
 
-    if (release || !space || !plain || !voiceSettings().enabled || !voiceCanStart()) return
+    const hold = voiceSettings().mode === "hold"
+    if (release || !space || !plain || !voiceSettings().enabled || !voiceCanStart(hold || !!voiceHoldKey())) return
     consume(event)
     if (repeat) return
     voiceLastSpace = now
-    if (voiceSettings().mode === "tap") {
+    if (!hold) {
       startVoice("tap")
       return
     }
     // 日本語入力の全角空白は、離した合図が来ない端末があるため常にキーリピートで判定する。
     const kitty = event.source === "kitty" && char !== "\u3000"
     voiceLastKitty = kitty
-    startVoice("hold", false)
+    // 空欄なら話し始めを落とさないよう裏で録音を始める。文の途中は文章を打つたびにマイクを開かないよう、
+    // 長押しと分かってから始める(Claude Code と同じ)。
+    if (voicePromptEmpty()) startVoice("hold", false)
     // 空白はすぐに入れる(長押しを使わない人の入力を遅らせない)。長押しと分かったら取り除く。
     if (char && input && !input.isDestroyed) input.insertText(char)
-    const pending = {
+    const pending: VoicePending = {
       kitty,
       char,
+      after: char && input && !input.isDestroyed ? { text: input.plainText, cursor: input.cursorOffset } : undefined,
       timer: setTimeout(
         () => {
           if (!kitty) return resolvePendingAsTap()
           voicePending = undefined
           removePendingChar(pending)
-          if (!voiceCanStart()) return cancelVoice(true)
+          if (!voiceCanStart(true)) return cancelVoice(true)
           if (voiceRecording) confirmVoice()
           else startVoice("hold")
         },

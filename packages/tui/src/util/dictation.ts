@@ -675,11 +675,16 @@ type Piece = { text: string } | { error: unknown }
 /// `/v status` の表示。
 export function describeVoice(settings: VoiceSettings, english: boolean, keyLabel: string, holdKey?: HoldKey) {
   const text = (ja: string, en: string) => (english ? en : ja)
-  const where = holdKey ? holdKey.label : text("空欄で Space", "Space on an empty prompt")
   const how =
     settings.mode === "hold"
-      ? text(`${where} を長押しして話し、離すと入力欄に入ります`, `Hold ${where}, release to insert`)
-      : text(`${where} を1回押して話し、もう1回押すと送信します`, `Tap ${where}, tap again to send`)
+      ? text(
+          `${holdKey ? holdKey.label : "Space"} を長押しして話し、離すとカーソルの位置に入ります(文の途中でも使えます)`,
+          `Hold ${holdKey ? holdKey.label : "Space"} (even mid-sentence), release to insert at the cursor`,
+        )
+      : text(
+          `${holdKey ? holdKey.label : "空欄で Space"} を1回押して話し、もう1回押すと送信します`,
+          `Tap ${holdKey ? holdKey.label : "Space on an empty prompt"}, tap again to send`,
+        )
   return [
     text(`音声入力: ${settings.enabled ? "ON" : "OFF"}(${settings.mode === "hold" ? "長押し" : "タップ"})`, `Voice input: ${settings.enabled ? "on" : "off"} (${settings.mode})`),
     settings.enabled ? how : text("/v on で有効にできます", "Turn on with /v on"),

@@ -932,3 +932,110 @@ test("a space appears immediately even while a hold is being detected, and is re
     await teardown(s)
   }
 })
+
+test("hold mode: holding space mid-sentence dictates at the cursor (Claude Code style), mic opens only once a hold is seen", async () => {
+  const voice = fakeVoice("and add a test")
+  const s = await setup()
+  try {
+    await s.app.mockInput.typeText("fix the bug")
+    await s.app.renderOnce()
+    s.emit(key("space", "press", "raw"))
+    await s.app.renderOnce()
+    // 文の途中の1回目の Space は普通の空白。まだマイクは開かない(文章を打つたびに開かない)。
+    expect(s.prompt.current.input).toBe("fix the bug ")
+    await Bun.sleep(300)
+    expect(voice.spawned).toBe(0)
+    for (let i = 0; i < 6; i++) {
+      s.emit(key("space", "press", "raw"))
+      await Bun.sleep(40)
+    }
+    // 長押しと分かったら入れた空白を取り除いて録音する。
+    expect(voice.spawned).toBe(1)
+    expect(s.prompt.current.input).toBe("fix the bug")
+    await wait(() => s.prompt.current.input === "fix the bug and add a test", 3000)
+    expect(voice.transcribed).toBe(1)
+    expect(s.posts).toEqual([])
+  } finally {
+    await teardown(s)
+  }
+})
+
+test("kitty: holding space mid-sentence also dictates; a short tap stays a space and opens nothing", async () => {
+  const voice = fakeVoice("and add a test")
+  const s = await setup()
+  try {
+    await s.app.mockInput.typeText("fix the bug")
+    await s.app.renderOnce()
+    s.emit(key("space", "press", "kitty"))
+    await Bun.sleep(40)
+    s.emit(key("space", "release", "kitty"))
+    await s.app.renderOnce()
+    expect(s.prompt.current.input).toBe("fix the bug ")
+    expect(voice.spawned).toBe(0)
+    await s.app.mockInput.typeText("now")
+    await s.app.renderOnce()
+    expect(s.prompt.current.input).toBe("fix the bug now")
+    s.emit(key("space", "press", "kitty"))
+    await waitRecording(s)
+    expect(s.prompt.current.input).toBe("fix the bug now")
+    await Bun.sleep(200)
+    s.emit(key("space", "release", "kitty"))
+    await wait(() => s.prompt.current.input === "fix the bug now and add a test")
+    expect(voice.transcribed).toBe(1)
+  } finally {
+    await teardown(s)
+  }
+})
+
+test("typing words with spaces mid-sentence never opens the microphone", async () => {
+  const voice = fakeVoice()
+  const s = await setup()
+  try {
+    await s.app.mockInput.typeText("fix")
+    for (const word of ["the", "failing", "test"]) {
+      s.emit(key("space", "press", "raw"))
+      await s.app.mockInput.typeText(word)
+    }
+    await Bun.sleep(900)
+    await s.app.renderOnce()
+    expect(s.prompt.current.input).toBe("fix the failing test")
+    expect(voice.spawned).toBe(0)
+  } finally {
+    await teardown(s)
+  }
+})
+
+test("dictation lands at the cursor in the middle of the text, keeping what follows", async () => {
+  fakeVoice("big")
+  const s = await setup()
+  try {
+    await s.app.mockInput.typeText("hello world")
+    await s.app.renderOnce()
+    for (let i = 0; i < 6; i++) await s.app.mockInput.pressArrow("left")
+    await s.app.renderOnce()
+    s.emit(key("space", "press", "kitty"))
+    await waitRecording(s)
+    await Bun.sleep(200)
+    s.emit(key("space", "release", "kitty"))
+    await wait(() => s.prompt.current.input === "hello big world")
+  } finally {
+    await teardown(s)
+  }
+})
+
+test("tap mode keeps Space as a plain space once the prompt has text", async () => {
+  const voice = fakeVoice()
+  const s = await setup({ voice_input: { enabled: true, mode: "tap" }, voice_input_consent: true })
+  try {
+    await s.app.mockInput.typeText("fix")
+    await s.app.renderOnce()
+    s.emit(key("space", "press", "kitty"))
+    await Bun.sleep(300)
+    s.emit(key("space", "release", "kitty"))
+    await s.app.renderOnce()
+    expect(s.prompt.current.input).toBe("fix ")
+    expect(voice.spawned).toBe(0)
+  } finally {
+    await teardown(s)
+  }
+})
