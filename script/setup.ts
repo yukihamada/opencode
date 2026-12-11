@@ -8,7 +8,8 @@ if (Bun.version !== expected) {
   console.error(
     `This repository pins Bun ${expected} in package.json; you are using Bun ${Bun.version}. ` +
       "Dependency patches may not apply with a different Bun version. " +
-      `Switch to Bun ${expected} and rerun \`bun run setup\`.`,
+      `Switch to Bun ${expected} (curl -fsSL https://bun.sh/install | bash -s "bun-v${expected}") and rerun \`bun run setup\`, ` +
+      "or run `bun install` directly to continue with your current version.",
   )
   process.exit(1)
 }

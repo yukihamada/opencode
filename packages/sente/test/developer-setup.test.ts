@@ -18,6 +18,8 @@ test("developer setup stops before install on a Bun version mismatch", async () 
     expect(mismatch.exitCode).toBe(1)
     expect(mismatch.stderr.toString()).toContain(`pins Bun ${other} in package.json; you are using Bun ${Bun.version}`)
     expect(mismatch.stderr.toString()).toContain("bun run setup")
+    expect(mismatch.stderr.toString()).toContain(`bun-v${other}`)
+    expect(mismatch.stderr.toString()).toContain("run `bun install` directly")
     expect(mismatch.stdout.toString()).not.toContain("bun install")
 
     await setup(Bun.version)
