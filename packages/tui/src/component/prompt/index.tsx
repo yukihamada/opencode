@@ -75,6 +75,7 @@ import {
   type VoiceCommand,
   type VoiceSettings,
 } from "../../util/dictation"
+import { prepareLiveHelper, prepareVoiceMac, type Duck } from "../../util/dictation-mac"
 import { stopSpeaking } from "../../util/voice"
 import { spendLabel, startOfDay, todayCost, turnCostWithSubagents } from "../../util/spend"
 import { btwText, parseBtwCommand } from "../../util/btw"
@@ -946,7 +947,7 @@ export function Prompt(props: PromptProps) {
   const voiceConsented = () => kv.get("voice_input_consent", false) === true
   type VoiceSource = "hold" | "tap" | "toggle"
   const [voiceUi, setVoiceUi] = createSignal<
-    { phase: "recording" | "transcribing"; source: VoiceSource; level: number; elapsed: number; partial?: string } | undefined
+    { phase: "recording" | "transcribing"; source: VoiceSource; level: number; elapsed: number; partial?: string; live?: string } | undefined
   >()
   const VOICE_KITTY_HOLD_MS = 200
   // キーリピートが始まるまでの待ち時間。macOS の設定(リピート入力認識までの時間)+余裕。読めなければ 650ms。
@@ -965,6 +966,19 @@ export function Prompt(props: PromptProps) {
   let voiceRepeatGap = 0
   let voiceReleaseTimer: ReturnType<typeof setInterval> | undefined
   let voiceDisposed = false
+  let voiceDuck: Duck | undefined
+  // 他の音を残す割合。false なら下げない。
+  const voiceDuckKeep = () => {
+    const value = tuiConfig.voice?.duck
+    if (value === false) return 1
+    if (typeof value === "number" && Number.isFinite(value)) return Math.max(0, Math.min(1, value))
+    return 0.3
+  }
+  prepareVoiceMac(() => voiceDuck)
+  createEffect(() => {
+    // 音声入力が有効なら、未確定表示の補助プログラムを裏で用意しておく(macOS・初回だけ数秒)。
+    if (voiceSettings().enabled && tuiConfig.voice?.live !== false && process.env.NODE_ENV !== "test") void prepareLiveHelper()
+  })
 
   function english() {
     return language.current() !== "ja"
@@ -1053,6 +1067,15 @@ export function Prompt(props: PromptProps) {
         const ui = voiceUi()
         if (ui) setVoiceUi({ ...ui, partial })
       },
+      onLive: tuiConfig.voice?.live === false ? undefined : (live) => {
+        const ui = voiceUi()
+        if (ui) setVoiceUi({ ...ui, live })
+      },
+      onStop: () => {
+        const state = voiceDuck
+        voiceDuck = undefined
+        dictationBackend.restore(state)
+      },
       onAutoStop: () => {
         clearInterval(voiceReleaseTimer)
         voiceReleaseTimer = undefined
@@ -1076,7 +1099,11 @@ export function Prompt(props: PromptProps) {
     voiceConfirmed = true
     // Sente の声(KOE)が読み上げ中なら止める。自分の声だけを拾うため。
     if (process.env.NODE_ENV !== "test") stopSpeaking()
-    setVoiceUi({ phase: "recording", source: voiceSource ?? "toggle", level: 0, elapsed: 0 })
+    // 録音中は他の音(音楽・動画)を小さくする。止めた時に戻す。
+    if (!voiceDuck) voiceDuck = dictationBackend.duck(voiceDuckKeep())
+    // 長押しと分かる前(先行録音中)に文字になった分も見せる。
+    const live = tuiConfig.voice?.live === false ? undefined : voiceRecording.liveSoFar || undefined
+    setVoiceUi({ phase: "recording", source: voiceSource ?? "toggle", level: 0, elapsed: 0, live })
   }
 
   let voiceAsking = false
@@ -2342,10 +2369,11 @@ export function Prompt(props: PromptProps) {
                   if (ui().source === "tap") return t(`${key} で送信 · Esc で取消`, `${key} to send · Esc to cancel`)
                   return t(`${voiceKeyLabel()} か Space で確定 · Enter で送信 · Esc で取消`, `${voiceKeyLabel()} or Space to finish · Enter to send · Esc to cancel`)
                 }
-                // 録音中に先に文字になった分。長い時は末尾だけ見せる。
+                // 話しながらの未確定の文字(端末内の音声認識)。なければ先に文字になった分。長い時は末尾だけ見せる。
+                // 確定の文字は離した後の文字起こしで入る(それまでは薄い色のまま)。
                 const partial = () => {
-                  const text = ui().partial ?? ""
-                  return text.length > 60 ? "…" + text.slice(-60) : text
+                  const text = ui().live || ui().partial || ""
+                  return text.length > 120 ? "…" + text.slice(-120) : text
                 }
                 return (
                   <>

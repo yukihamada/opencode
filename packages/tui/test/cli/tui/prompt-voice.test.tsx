@@ -1064,3 +1064,136 @@ test("closing the consent dialog with Esc only skips this time; voice input stay
     await teardown(s)
   }
 })
+
+// 端末内の音声認識の代役。受け取った音の量に応じて、言葉を少しずつ「未確定」として返す。
+function fakeLive(words: string[]) {
+  const state = { spawned: 0, locale: "" }
+  backend.liveHelper = () => "fake-live"
+  backend.spawnLive = (_helper, locale) => {
+    state.spawned++
+    state.locale = locale
+    const stdin = new PassThrough()
+    const stdout = new PassThrough()
+    const proc = Object.assign(new EventEmitter(), { stdin, stdout, kill() { setImmediate(() => proc.emit("close", null)) } })
+    let bytes = 0
+    let shown = 0
+    stdin.on("data", (chunk: Buffer) => {
+      bytes += chunk.length
+      const next = Math.min(words.length, Math.floor(bytes / 6400) + 1)
+      if (next > shown) {
+        shown = next
+        stdout.write(JSON.stringify({ partial: words.slice(0, shown).join("") }) + "\n")
+      }
+    })
+    stdin.on("end", () => {
+      stdout.write(JSON.stringify({ final: words.join("") }) + "\n")
+      setImmediate(() => proc.emit("close", 0))
+    })
+    return proc as never
+  }
+  return state
+}
+
+test("live: words appear (not yet final) while talking, and the transcription replaces them on release", async () => {
+  fakeVoice("このテストを直してください")
+  const live = fakeLive(["この", "テストを", "直して"])
+  const s = await setup()
+  try {
+    s.emit(key("space", "press", "kitty"))
+    await waitRecording(s)
+    const start = Date.now()
+    while (!s.app.captureCharFrame().includes("このテストを直して")) {
+      if (Date.now() - start > 3000) throw new Error("live text did not appear " + JSON.stringify(live) + "\n" + s.app.captureCharFrame())
+      await Bun.sleep(20)
+      await s.app.renderOnce()
+    }
+    // 未確定の間は入力欄には入れない(表示だけ)。
+    expect(s.prompt.current.input).toBe("")
+    expect(live.locale).toBe("ja-JP")
+    s.emit(key("space", "release", "kitty"))
+    await wait(() => s.prompt.current.input === "このテストを直してください")
+  } finally {
+    await teardown(s)
+  }
+})
+
+test("live: if transcription fails, the on-device text is inserted with a warning", async () => {
+  const voice = fakeVoice("unused")
+  backend.fetch = async () => {
+    voice.transcribed++
+    return new Response("down", { status: 503 })
+  }
+  fakeLive(["テストを", "直して"])
+  const s = await setup()
+  try {
+    s.emit(key("space", "press", "kitty"))
+    await waitRecording(s)
+    await Bun.sleep(300)
+    s.emit(key("space", "release", "kitty"))
+    await wait(() => s.prompt.current.input === "テストを直して", 4000)
+    await wait(() => s.toastMessage().includes("音声認識の結果"))
+  } finally {
+    await teardown(s)
+  }
+})
+
+test("other sounds are turned down only while recording, never for a plain space", async () => {
+  fakeVoice()
+  const calls: string[] = []
+  backend.duck = (keep) => (calls.push(`duck ${keep}`), { original: 50, ducked: 15 })
+  backend.restore = (state) => void calls.push(`restore ${state?.original}`)
+  const s = await setup()
+  try {
+    // ただの空白: 先に録音は始まるが、音量は触らない。
+    s.emit(key("space", "press", "kitty"))
+    await Bun.sleep(40)
+    s.emit(key("space", "release", "kitty"))
+    await Bun.sleep(100)
+    expect(calls.filter((call) => call.startsWith("duck"))).toEqual([])
+    s.prompt.reset()
+    await s.app.renderOnce()
+    s.emit(key("space", "press", "kitty"))
+    await waitRecording(s)
+    expect(calls).toContain("duck 0.3")
+    expect(calls).not.toContain("restore 50")
+    await Bun.sleep(200)
+    s.emit(key("space", "release", "kitty"))
+    // マイクを止めた時点で戻す(文字起こしを待たない)。
+    await wait(() => calls.includes("restore 50"))
+    await wait(() => s.prompt.current.input === "テストを直して")
+    expect(calls.filter((call) => call === "restore 50").length).toBe(1)
+  } finally {
+    await teardown(s)
+  }
+})
+
+test("Esc while recording also restores the volume", async () => {
+  fakeVoice()
+  const calls: string[] = []
+  backend.duck = () => (calls.push("duck"), { original: 40, ducked: 12 })
+  backend.restore = () => void calls.push("restore")
+  const s = await setup()
+  try {
+    s.emit(key("space", "press", "kitty", { ctrl: true }))
+    await waitRecording(s)
+    s.emit(key("escape", "press", "kitty"))
+    await wait(() => calls.includes("restore"))
+    expect(calls).toEqual(["duck", "restore"])
+  } finally {
+    await teardown(s)
+  }
+})
+
+test("voice.duck=false leaves the volume alone", async () => {
+  fakeVoice()
+  const keeps: number[] = []
+  backend.duck = (keep) => (keeps.push(keep), undefined)
+  const s = await setup(undefined, { voice: { duck: false } })
+  try {
+    s.emit(key("space", "press", "kitty", { ctrl: true }))
+    await waitRecording(s)
+    expect(keeps).toEqual([1])
+  } finally {
+    await teardown(s)
+  }
+})

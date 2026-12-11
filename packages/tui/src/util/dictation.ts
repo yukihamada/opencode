@@ -1,7 +1,8 @@
 import { spawn as nodeSpawn, spawnSync, type ChildProcess } from "node:child_process"
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
+import * as mac from "./dictation-mac"
 
 // 音声入力(話した言葉を入力欄に入れる機能)。録音・無音検出・文字起こしを TUI の
 // 中だけで行い、サーバーのセッションやモデルには何も送らない(送信は本人の Enter か
@@ -341,6 +342,14 @@ export const backend = {
     }) }
     return repeatCache.value
   },
+  /// 話しながらの未確定表示に使う端末内の音声認識(macOS)。使えなければ undefined。
+  liveHelper: (): string | undefined => (process.env.NODE_ENV === "test" ? undefined : mac.liveHelper()),
+  spawnLive: (helper: string, locale: string): ChildProcess =>
+    nodeSpawn(helper, [locale], { stdio: ["pipe", "pipe", "ignore"] }),
+  /// 録音中に他の音を小さくする(macOS)。
+  duck: (keep: number): mac.Duck | undefined =>
+    process.platform === "darwin" && process.env.NODE_ENV !== "test" ? mac.duck(keep) : undefined,
+  restore: (state: mac.Duck | undefined) => (process.env.NODE_ENV === "test" ? undefined : mac.restore(state)),
   gitBranch: (directory: string) => {
     try {
       const out = spawnSync("git", ["-C", directory, "branch", "--show-current"], { encoding: "utf8", timeout: 2000 })
@@ -417,6 +426,10 @@ export type RecordingEvents = {
   onTranscribing?: () => void
   /// 録音中に先に文字になった分(先頭から続けて決まった所まで)。
   onPartial?: (text: string) => void
+  /// 端末内の音声認識による、話しながらの未確定の文字(確定は文字起こしの結果)。
+  onLive?: (text: string) => void
+  /// マイクを止めた時(確定・取消・自動停止のどれでも1回だけ)。
+  onStop?: () => void
 }
 
 class RateLimited extends Error {}
@@ -424,6 +437,15 @@ class RateLimited extends Error {}
 /// 1回分の録音。finish() で文字起こし、cancel() で破棄。result はどちらでも1回だけ決まる。
 /// 話しながら文字にするため、6秒以上話した後の短い間(0.7秒)で区切り、その区切りを
 /// 録音中から順に文字起こしへ送る(onPartial で途中経過を返す)。離した時に残るのは最後の区切りだけ。
+/// SENTE_VOICE_DEBUG=1 の時だけ、状態フォルダの voice-debug.log に書く(不具合の切り分け用)。
+function voiceDebug(message: string) {
+  if (!process.env.SENTE_VOICE_DEBUG) return
+  try {
+    const file = path.join(process.env.XDG_STATE_HOME || path.join(homedir(), ".local", "state"), "sente", "voice-debug.log")
+    appendFileSync(file, `${new Date().toISOString()} ${message}\n`)
+  } catch {}
+}
+
 export class Recording {
   readonly result: Promise<RecordingResult>
   private resolve!: (value: RecordingResult) => void
@@ -443,6 +465,9 @@ export class Recording {
   private abort = new AbortController()
   private pieces: Array<Promise<Piece>> = []
   private settled: Array<Piece | undefined> = []
+  private live?: ChildProcess
+  private liveText = ""
+  private liveFinal?: Promise<void>
 
   constructor(
     private readonly options: { recorder: Recorder; language?: string; lexicon?: string; english: boolean } & RecordingEvents,
@@ -482,6 +507,72 @@ export class Recording {
       })
     })
     this.timer = setInterval(() => this.tick(), 250)
+    this.startLive()
+  }
+
+  /// 端末内の音声認識に同じ音を流し、未確定の文字を受け取る。失敗しても録音には影響させない。
+  private startLive() {
+    if (!this.options.onLive) return voiceDebug("live: off")
+    const helper = backend.liveHelper()
+    voiceDebug(`live: helper=${helper ?? "none"}`)
+    if (!helper) return
+    try {
+      const live = backend.spawnLive(helper, mac.liveLocale(this.options.language))
+      this.live = live
+      live.stdin?.on("error", () => {})
+      live.on("error", () => (this.live = undefined))
+      let buffered = ""
+      this.liveFinal = new Promise((resolve) => {
+        live.on("close", () => resolve())
+        live.stdout?.on("data", (data: Buffer) => {
+          buffered += data.toString()
+          const lines = buffered.split("\n")
+          buffered = lines.pop() ?? ""
+          for (const line of lines) {
+            let value: { partial?: unknown; final?: unknown }
+            try {
+              value = JSON.parse(line)
+            } catch {
+              continue
+            }
+            voiceDebug(`live: ${line}`)
+            const text = typeof value.final === "string" ? value.final : typeof value.partial === "string" ? value.partial : undefined
+            if (text === undefined || !text.trim()) continue
+            this.liveText = text.trim()
+            if (!this.done) this.options.onLive?.(this.liveText)
+            if (typeof value.final === "string") resolve()
+          }
+        })
+      })
+    } catch {
+      this.live = undefined
+    }
+  }
+
+  private feedLive(chunk: Buffer) {
+    const stdin = this.live?.stdin
+    if (!stdin || stdin.destroyed || stdin.writableEnded) return
+    try {
+      stdin.write(chunk)
+    } catch {}
+  }
+
+  private endLive() {
+    try {
+      this.live?.stdin?.end()
+    } catch {}
+  }
+
+  private killLive() {
+    try {
+      this.live?.kill("SIGKILL")
+    } catch {}
+    this.live = undefined
+  }
+
+  /// いまの未確定の文字(端末内の音声認識)。
+  get liveSoFar() {
+    return this.liveText
   }
 
   get elapsedMs() {
@@ -492,6 +583,7 @@ export class Recording {
     if (this.done || (this.finishing && Date.now() > this.tailUntil)) return
     this.chunks.push(chunk)
     this.bytes += chunk.length
+    this.feedLive(chunk)
     const db = levelDb(chunk)
     const ms = (chunk.length / 2 / SAMPLE_RATE) * 1000
     if (db >= SPEECH_DB) {
@@ -561,8 +653,16 @@ export class Recording {
     }
   }
 
+  private stopped = false
+
   private stopProcess() {
     clearInterval(this.timer)
+    if (!this.stopped) {
+      this.stopped = true
+      try {
+        this.options.onStop?.()
+      } catch {}
+    }
     // ffmpeg(avfoundation)は SIGTERM/SIGINT では止まらない(実測)。生データは受け取り済みなので強制終了でよい。
     try {
       this.proc?.kill("SIGKILL")
@@ -573,6 +673,7 @@ export class Recording {
     if (this.done) return
     this.done = true
     this.stopProcess()
+    this.killLive()
     this.chunks = []
     this.resolve(value)
   }
@@ -627,6 +728,7 @@ export class Recording {
     }
     this.tailUntil = 0
     this.stopProcess()
+    this.endLive()
     const pcm = Buffer.concat(this.chunks, this.bytes)
     this.chunks = []
     // 声らしい音がない区切りは送らない(文字起こしの費用と幻聴を避ける)。
@@ -660,6 +762,22 @@ export class Recording {
         }),
         this.result
       )
+    // 文字起こしに失敗した時は、端末内の音声認識で文字になった分を使う(何も入らないよりよい)。
+    if (this.liveText || this.liveFinal) {
+      if (this.liveFinal) await Promise.race([this.liveFinal, new Promise((resolve) => setTimeout(resolve, 1500))])
+      if (this.liveText)
+        return (
+          this.settle({
+            type: "text",
+            text: this.liveText,
+            warning: text(
+              "文字起こしに失敗したので、この Mac の音声認識の結果を入れました。確かめてから送ってください",
+              "Transcription failed, so this Mac's speech recognition result was inserted. Check it before sending",
+            ),
+          }),
+          this.result
+        )
+    }
     if (failed instanceof RateLimited) return this.settle({ type: "error", message: failed.message }), this.result
     const reason = failed instanceof Error ? failed.message : String(failed)
     this.settle({
@@ -691,6 +809,9 @@ export function describeVoice(settings: VoiceSettings, english: boolean, keyLabe
     text(`${keyLabel} でも開始・確定できます。Esc で取消`, `${keyLabel} also starts/finishes. Esc cancels`),
     ...(process.platform === "darwin"
       ? [text("Ctrl+Space が入力ソースの切り替えに使われている Mac では、もう一方のキーを使ってください", "If macOS uses Ctrl+Space to switch input sources, use the other key")]
+      : []),
+    ...(process.platform === "darwin"
+      ? [text("録音中は他の音を小さくし、話した言葉をこの Mac の中で認識して薄く表示します(確定は離した後)", "While recording, other sounds are turned down and your words show faintly, recognized on this Mac (final text after release)")]
       : []),
     text(`自動送信: ${settings.autoSubmit ? "ON" : "OFF"}(/v auto on|off)`, `Auto-submit: ${settings.autoSubmit ? "on" : "off"} (/v auto on|off)`),
     privacyNotice(english),

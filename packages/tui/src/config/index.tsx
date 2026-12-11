@@ -76,6 +76,14 @@ export const Voice = Schema.Struct({
     description:
       "Key to hold for dictation: space (default; in tap mode only on an empty prompt), or e.g. f5, ctrl+k (works with text in the prompt). On macOS, alt+ keys need Option set as Meta in the terminal",
   }),
+  duck: Schema.optional(Schema.Union([Schema.Boolean, Schema.Number])).annotate({
+    description:
+      "Lower other sounds while recording (macOS): true (default) keeps 30% of the volume, a number 0-1 sets the share kept, false leaves the volume alone. Restored afterwards unless you changed it meanwhile",
+  }),
+  live: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Show your words live (not yet final) while you speak, using this Mac's on-device speech recognition (default: true on macOS). The final text still comes from transcription",
+  }),
   device: Schema.optional(Schema.String).annotate({
     description: "Microphone to record from: macOS avfoundation index or name, Linux ALSA/Pulse device, Windows DirectShow device name. Default: system default (Windows: first device)",
   }),

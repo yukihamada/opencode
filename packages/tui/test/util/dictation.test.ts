@@ -535,3 +535,34 @@ test("the rate limit message follows the server's reason (count, 10-minute or da
     expect(result.type === "error" && result.message).toContain(expected)
   }
 })
+
+import { duck as macDuck, restore as macRestore, liveLocale } from "../../src/util/dictation-mac"
+
+test("duck lowers to the kept share and restore puts it back only if untouched", () => {
+  let level: number | undefined = 60
+  const io = { get: () => level, set: (value: number) => void (level = value) }
+  const state = macDuck(0.3, io)
+  expect(state).toEqual({ original: 60, ducked: 18 })
+  expect(level).toBe(18)
+  macRestore(state, io)
+  expect(level).toBe(60)
+  // 録音中に本人が音量を変えたら、その値を残す。
+  const again = macDuck(0.3, io)
+  level = 35
+  macRestore(again, io)
+  expect(level).toBe(35)
+  // 消音中・読めない時・下げる必要がない時は何もしない。
+  level = undefined
+  expect(macDuck(0.3, io)).toBeUndefined()
+  level = 0
+  expect(macDuck(0.3, io)).toBeUndefined()
+  level = 50
+  expect(macDuck(1, io)).toBeUndefined()
+  expect(level).toBe(50)
+})
+
+test("liveLocale maps transcription codes to speech recognition locales", () => {
+  expect(liveLocale("ja")).toBe("ja-JP")
+  expect(liveLocale("en")).toBe("en-US")
+  expect(liveLocale(undefined)).toBe("")
+})
