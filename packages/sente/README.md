@@ -1,9 +1,10 @@
 # js
 
-To install dependencies:
+To install dependencies, follow the [development setup](../../CONTRIBUTING.md#developing-opencode)
+from the repository root:
 
 ```bash
-bun install
+bun run setup
 ```
 
 To run:
