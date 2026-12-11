@@ -31,11 +31,11 @@ https://github.com/anomalyco/models.dev
 
 ## Developing OpenCode
 
-- Requirements: Bun 1.3+
+- Use the Bun version pinned in `package.json` (`packageManager`). Check yours with `bun --version` and see the [Bun installation guide](https://bun.sh/docs/installation) if you need to switch versions.
 - Install dependencies and start the dev server from the repo root:
 
   ```bash
-  bun install
+  bun run setup
   bun dev
   ```
 

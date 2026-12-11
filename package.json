@@ -6,6 +6,7 @@
   "type": "module",
   "packageManager": "bun@1.4.0",
   "scripts": {
+    "setup": "bun script/setup.ts",
     "dev": "bun run --cwd packages/opencode src/index.ts",
     "dev:desktop": "bun --cwd packages/desktop dev",
     "dev:web": "bun --cwd packages/app dev",
