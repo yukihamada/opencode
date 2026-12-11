@@ -1310,3 +1310,23 @@ test("mid-sentence with a slow key repeat setting: the hold is still detected", 
     await teardown(s)
   }
 })
+
+test("mid-sentence with a slow repeat setting: three spaces tapped 300 ms apart stay spaces", async () => {
+  const voice = fakeVoice()
+  backend.keyRepeatIntervalMs = () => 300
+  const s = await setup()
+  try {
+    await s.app.mockInput.typeText("fix")
+    await s.app.renderOnce()
+    for (let i = 0; i < 3; i++) {
+      s.emit(key("space", "press", "raw"))
+      await Bun.sleep(i === 0 ? 700 : 300)
+    }
+    await Bun.sleep(700)
+    await s.app.renderOnce()
+    expect(voice.spawned).toBe(0)
+    expect(s.prompt.current.input).toBe("fix   ")
+  } finally {
+    await teardown(s)
+  }
+})

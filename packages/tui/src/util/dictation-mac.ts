@@ -247,13 +247,31 @@ function parseVolume(out: string | undefined) {
   return out && out !== "muted" && Number.isFinite(value) ? value : undefined
 }
 
-export type VolumeIO = { get(): Promise<number | undefined>; set(value: number): Promise<void> }
+export type VolumeIO = {
+  get(): Promise<number | undefined>
+  set(value: number): Promise<void>
+  /// 消音中でも読める音量の値と消音かどうか。
+  raw?(): Promise<{ level: number; muted: boolean } | undefined>
+  /// 消音のまま音量の値だけ戻す(音量を変えると消音が解けるので、同じ呼び出しで消音に戻す)。
+  setMuted?(value: number): Promise<void>
+}
+
+const clampVolume = (value: number) => Math.max(0, Math.min(100, Math.round(value)))
 
 export const volume: VolumeIO = {
   /// 出力音量(0〜100)。消音中・読めない時は undefined。
   get: async () => parseVolume(await osascriptAsync(GET_VOLUME)),
   set: async (value: number) => {
-    await osascriptAsync(`set volume output volume ${Math.max(0, Math.min(100, Math.round(value)))}`)
+    await osascriptAsync(`set volume output volume ${clampVolume(value)}`)
+  },
+  raw: async () => {
+    const out = await osascriptAsync('set s to get volume settings\nreturn ((output volume of s) as text) & "," & ((output muted of s) as text)')
+    const [level, muted] = (out ?? "").split(",")
+    const value = Number(level)
+    return Number.isFinite(value) && level !== "" ? { level: value, muted: muted === "true" } : undefined
+  },
+  setMuted: async (value: number) => {
+    await osascriptAsync(`set volume output volume ${clampVolume(value)}\nset volume with output muted`)
   },
 }
 
@@ -320,11 +338,16 @@ function startGuard(state: Duck) {
   const script = [
     `while kill -0 ${process.pid} 2>/dev/null; do sleep 1; done`,
     `[ -f "$DUCK_FILE" ] || exit 0`,
-    `now=$(/usr/bin/osascript -e 'set s to get volume settings' -e 'if output muted of s then return "muted"' -e 'return output volume of s' 2>/dev/null)`,
-    // 消音中("muted")・読めない時など数字でない時は音量に触らず記録だけ消す(消音を解除しない)。
+    `now=$(/usr/bin/osascript -e 'output volume of (get volume settings)' 2>/dev/null)`,
+    `muted=$(/usr/bin/osascript -e 'output muted of (get volume settings)' 2>/dev/null)`,
+    // 読めない時など数字でない時は音量に触らず記録だけ消す。
     `case "$now" in ''|*[!0-9]*) rm -f "$DUCK_FILE"; exit 0;; esac`,
+    // 下げた値は読み戻しで少しずれることがあるので ±2 まで同じとみなす。
     `d=$((now - ${state.ducked}))`,
-    `if [ "$d" -ge -1 ] && [ "$d" -le 1 ]; then /usr/bin/osascript -e 'set volume output volume ${state.original}'; fi`,
+    `if [ "$d" -ge -2 ] && [ "$d" -le 2 ]; then`,
+    // 消音中は消音を保ったまま値だけ戻す(音量を変えると消音が解けるので同じ呼び出しで戻す)。
+    `  if [ "$muted" = "true" ]; then /usr/bin/osascript -e 'set volume output volume ${state.original}' -e 'set volume with output muted'; else /usr/bin/osascript -e 'set volume output volume ${state.original}'; fi`,
+    `fi`,
     `rm -f "$DUCK_FILE"`,
   ].join("\n")
   const proc = spawn("/bin/sh", ["-c", script], {
@@ -341,7 +364,11 @@ function startGuard(state: Duck) {
 export function restore(state: Duck | undefined, io: VolumeIO = volume): Promise<void> {
   if (!state) return Promise.resolve()
   return inOrder(async () => {
-    if (SAME(await io.get(), state.ducked)) await io.set(state.original)
+    const raw = io.raw ? await io.raw() : undefined
+    if (raw?.muted) {
+      // 録音中に消音にした: 消音は保ったまま、解除した時に元の音量になるよう値だけ戻す。
+      if (SAME(raw.level, state.ducked) && io.setMuted) await io.setMuted(state.original)
+    } else if (SAME(raw ? raw.level : await io.get(), state.ducked)) await io.set(state.original)
     if (state.guard)
       try {
         process.kill(state.guard, "SIGKILL")
@@ -358,6 +385,8 @@ export function restoreSync(state: Duck | undefined) {
   if (!state) return
   try {
     const now = parseVolume(spawnSync("/usr/bin/osascript", ["-e", GET_VOLUME], { encoding: "utf8", timeout: 2000 }).stdout?.trim())
+    // 消音中・読めない時は、消音を保って戻せる見張り役に任せる(記録と見張り役を残す)。
+    if (now === undefined) return
     if (SAME(now, state.ducked)) spawnSync("/usr/bin/osascript", ["-e", `set volume output volume ${state.original}`], { timeout: 2000 })
     rmSync(DUCK_FILE(), { force: true })
     if (state.guard) process.kill(state.guard, "SIGKILL")

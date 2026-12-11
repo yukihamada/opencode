@@ -597,3 +597,19 @@ test("releasing and holding again at once never takes the lowered volume as the 
   await macRestore(state, io)
   expect(level).toBe(44)
 })
+
+test("restoring while muted puts the level back but keeps the mute", async () => {
+  let level = 44
+  let muted = false
+  const io = {
+    get: async () => (muted ? undefined : level),
+    set: async (value: number) => void ((level = value), (muted = false)),
+    raw: async () => ({ level, muted }),
+    setMuted: async (value: number) => void ((level = value), (muted = true)),
+  }
+  const state = await macDuck(0.3, io, false)
+  muted = true
+  await macRestore(state, io)
+  expect(level).toBe(44)
+  expect(muted).toBe(true)
+})

@@ -972,6 +972,8 @@ export function Prompt(props: PromptProps) {
     // 文の途中(kitty 以外): リピートらしい2回目を受けた時刻と、そのために飲み込んだ空白の数。
     repeatAt?: number
     swallowed?: number
+    // リピートらしい速さで続いた回数(遅いリピート設定では2回続いて初めて長押しとみなす)。
+    quick?: number
   }
   let voicePending: VoicePending | undefined
   let voiceSwallow: { kitty: boolean } | undefined
@@ -1425,7 +1427,12 @@ export function Prompt(props: PromptProps) {
         }
         // 文の途中は、間を空けた2回の空白(字下げ等)を長押しと取り違えないよう、
         // キーリピートらしい速さ(150ms 以内)でもう1回来るまで待つ。
-        if (voicePending.midText && (voicePending.repeatAt === undefined || now - voicePending.repeatAt > voiceRepeatGapMax())) {
+        const quickGap = voicePending.repeatAt !== undefined && now - voicePending.repeatAt <= voiceRepeatGapMax()
+        if (quickGap) voicePending.quick = (voicePending.quick ?? 0) + 1
+        // 速いリピート(150ms 以内)は1回で確か。遅い設定は手で打つ速さと重なるので2回続くまで待つ。
+        const needed = voiceRepeatGapMax() > 150 ? 2 : 1
+        if (voicePending.midText && (voicePending.quick ?? 0) < needed) {
+          if (!quickGap) voicePending.quick = 0
           voicePending.repeatAt = now
           voicePending.swallowed = (voicePending.swallowed ?? 0) + 1
           voiceLastSpace = now
