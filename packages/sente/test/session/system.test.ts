@@ -123,6 +123,15 @@ describe("session.system", () => {
     }
   })
 
+  test("work tracking rules keep todowrite from taking a response of its own", () => {
+    // 20261212 daily run: 3 of 30 steps were todowrite-only — the first step registered the list
+    // before any work ("before or while you work on it"), and status flips were sent alone.
+    expect(SystemPrompt.WORK_TRACKING).toContain("in the same response as your first tool call")
+    expect(SystemPrompt.WORK_TRACKING).toContain("never spend a response on todowrite alone")
+    expect(SystemPrompt.WORK_TRACKING).toContain("mark the last item completed together with the final check")
+    expect(SystemPrompt.WORK_TRACKING).not.toContain("before or while you work on it")
+  })
+
   test("selects the Kimi prompt for official provider model IDs", () => {
     for (const providerID of ["kimi-for-coding", "moonshotai", "moonshotai-cn"]) {
       const prompt = SystemPrompt.provider({ providerID, api: { id: "k3" } } as Provider.Model)[0]
