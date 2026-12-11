@@ -578,3 +578,22 @@ test("liveLocale maps transcription codes to speech recognition locales", () => 
   expect(liveLocale("en")).toBe("en-US")
   expect(liveLocale(undefined)).toBe("")
 })
+
+
+test("releasing and holding again at once never takes the lowered volume as the original", async () => {
+  let level: number | undefined = 44
+  const slow = () => Bun.sleep(30)
+  const io = {
+    get: async () => (await slow(), level),
+    set: async (value: number) => (await slow(), void (level = value)),
+  }
+  const first = await macDuck(0.3, io, false)
+  // 離した直後(戻している最中)に押し直す。
+  const restoring = macRestore(first, io)
+  const second = macDuck(0.3, io, false)
+  await restoring
+  const state = await second
+  expect(state?.original).toBe(44)
+  await macRestore(state, io)
+  expect(level).toBe(44)
+})

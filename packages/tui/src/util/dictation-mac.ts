@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 
@@ -105,11 +105,29 @@ export function liveHelperPath() {
 }
 
 let building: Promise<string | undefined> | undefined
+
+/// 作れなかった記録が1日以内か(一時的な失敗でずっと使えなくならないよう、1日たてば試し直す)。
+function recentlyFailed(marker: string) {
+  try {
+    return Date.now() - statSync(marker).mtimeMs < 86_400_000
+  } catch {
+    return false
+  }
+}
+
+// 音声認識の許可がない(断られた)と分かったら、この起動中は未確定表示を出さない。
+let liveDenied = false
+export function markLiveDenied() {
+  liveDenied = true
+}
+export function liveDeniedNow() {
+  return liveDenied
+}
 let failed = false
 
 /// 作ってあればそのパス。なければ undefined(裏で作り始める)。
 export function liveHelper(): string | undefined {
-  if (process.platform !== "darwin" || process.env.SENTE_VOICE_LIVE === "0") return undefined
+  if (process.platform !== "darwin" || process.env.SENTE_VOICE_LIVE === "0" || liveDenied) return undefined
   const target = liveHelperPath()
   if (existsSync(target)) return target
   void prepareLiveHelper()
@@ -118,7 +136,7 @@ export function liveHelper(): string | undefined {
 
 /// 補助プログラムが用意できているか(作り始めはしない)。
 export function liveReady() {
-  return process.platform === "darwin" && process.env.SENTE_VOICE_LIVE !== "0" && existsSync(liveHelperPath())
+  return process.platform === "darwin" && process.env.SENTE_VOICE_LIVE !== "0" && !liveDenied && existsSync(liveHelperPath())
 }
 
 /// 開発ツール(Command Line Tools / Xcode)が入っているか。入っていない時に xcrun を呼ぶと
@@ -138,7 +156,7 @@ export function prepareLiveHelper(): Promise<string | undefined> {
   if (existsSync(target)) return Promise.resolve(target)
   if (building) return building
   // 前に作れなかった(同じ版)なら毎回は試さない。
-  if (existsSync(`${target}.failed`) || !hasDeveloperTools()) {
+  if (recentlyFailed(`${target}.failed`) || !hasDeveloperTools()) {
     failed = true
     return Promise.resolve(undefined)
   }
@@ -264,55 +282,75 @@ function otherDucking() {
   }
 }
 
-/// 音量を keep 倍に下げる(下げた時の記録を返す)。下げる必要がない・できない時は undefined。
-/// 別の Sente が下げている最中なら重ねて下げない(元の音量を取り違えないため)。
-export async function duck(keep: number, io: VolumeIO = volume, guard = true): Promise<Duck | undefined> {
-  if (keep >= 1 || (guard && otherDucking())) return undefined
-  const original = await io.get()
-  if (original === undefined) return undefined
-  const target = Math.round(original * Math.max(0, keep))
-  if (target >= original) return undefined
-  await io.set(target)
-  const ducked = (await io.get()) ?? target
-  const state: Duck = { original, ducked }
-  if (guard && process.env.NODE_ENV !== "test") {
-    try {
-      mkdirSync(stateDir(), { recursive: true, mode: 0o700 })
-      writeFileSync(DUCK_FILE(), JSON.stringify(state), { mode: 0o600 })
-      state.guard = startGuard(state)
-    } catch {}
-  }
-  return state
+// 下げる・戻すは必ず1本の列で順に行う(離してすぐ押し直した時、戻しきる前の低い音量を
+// 「元の音量」と読んでしまわないように)。
+let volumeQueue: Promise<unknown> = Promise.resolve()
+function inOrder<T>(task: () => Promise<T>): Promise<T> {
+  const next = volumeQueue.then(task, task)
+  volumeQueue = next.catch(() => {})
+  return next
 }
 
-/// Sente が消えたら音量を戻す見張り役。
+/// 音量を keep 倍に下げる(下げた時の記録を返す)。下げる必要がない・できない時は undefined。
+/// 別の Sente が下げている最中なら重ねて下げない(元の音量を取り違えないため)。
+export function duck(keep: number, io: VolumeIO = volume, guard = true): Promise<Duck | undefined> {
+  return inOrder(async () => {
+    if (keep >= 1 || (guard && otherDucking())) return undefined
+    const original = await io.get()
+    if (original === undefined) return undefined
+    const target = Math.round(original * Math.max(0, keep))
+    if (target >= original) return undefined
+    const state: Duck = { original, ducked: target }
+    // 下げる前に記録と見張り役を用意する(下げた直後に落ちても戻せるように)。
+    if (guard && process.env.NODE_ENV !== "test") {
+      try {
+        mkdirSync(stateDir(), { recursive: true, mode: 0o700 })
+        writeFileSync(DUCK_FILE(), JSON.stringify(state), { mode: 0o600 })
+        state.guard = startGuard(state)
+      } catch {}
+    }
+    await io.set(target)
+    state.ducked = (await io.get()) ?? target
+    return state
+  })
+}
+
+/// Sente が消えたら音量を戻す見張り役。記録ファイルの場所は環境変数で渡す(引用符の問題を避ける)。
 function startGuard(state: Duck) {
-  const file = DUCK_FILE()
   const script = [
     `while kill -0 ${process.pid} 2>/dev/null; do sleep 1; done`,
-    `[ -f '${file}' ] || exit 0`,
-    `now=$(/usr/bin/osascript -e 'output volume of (get volume settings)' 2>/dev/null)`,
+    `[ -f "$DUCK_FILE" ] || exit 0`,
+    `now=$(/usr/bin/osascript -e 'set s to get volume settings' -e 'if output muted of s then return "muted"' -e 'return output volume of s' 2>/dev/null)`,
+    // 消音中("muted")・読めない時など数字でない時は音量に触らず記録だけ消す(消音を解除しない)。
+    `case "$now" in ''|*[!0-9]*) rm -f "$DUCK_FILE"; exit 0;; esac`,
     `d=$((now - ${state.ducked}))`,
     `if [ "$d" -ge -1 ] && [ "$d" -le 1 ]; then /usr/bin/osascript -e 'set volume output volume ${state.original}'; fi`,
-    `rm -f '${file}'`,
+    `rm -f "$DUCK_FILE"`,
   ].join("\n")
-  const proc = spawn("/bin/sh", ["-c", script], { detached: true, stdio: "ignore" })
+  const proc = spawn("/bin/sh", ["-c", script], {
+    detached: true,
+    stdio: "ignore",
+    env: { PATH: "/usr/bin:/bin", DUCK_FILE: DUCK_FILE() },
+  })
   proc.unref()
   return proc.pid
 }
 
 /// 元の音量に戻す。下げた後に本人が音量を変えていたら、その値を尊重して触らない。
-export async function restore(state: Duck | undefined, io: VolumeIO = volume) {
-  if (!state) return
-  if (state.guard)
-    try {
-      process.kill(state.guard, "SIGKILL")
-    } catch {}
-  if (process.env.NODE_ENV !== "test")
-    try {
-      rmSync(DUCK_FILE(), { force: true })
-    } catch {}
-  if (SAME(await io.get(), state.ducked)) await io.set(state.original)
+/// 戻し終えてから見張り役と記録を片付ける(戻す途中で落ちても見張り役が戻す)。
+export function restore(state: Duck | undefined, io: VolumeIO = volume): Promise<void> {
+  if (!state) return Promise.resolve()
+  return inOrder(async () => {
+    if (SAME(await io.get(), state.ducked)) await io.set(state.original)
+    if (state.guard)
+      try {
+        process.kill(state.guard, "SIGKILL")
+      } catch {}
+    if (process.env.NODE_ENV !== "test")
+      try {
+        rmSync(DUCK_FILE(), { force: true })
+      } catch {}
+  })
 }
 
 /// 終了時(同期)。見張り役も後から戻すが、すぐ戻せる時はここで戻す。

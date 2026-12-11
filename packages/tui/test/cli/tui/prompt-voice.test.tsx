@@ -255,6 +255,7 @@ function fakeVoice(text: string | string[] = "テストを直して", delayMs = 
     return proc as never
   }
   backend.keyRepeatDelayMs = () => undefined
+  backend.keyRepeatIntervalMs = () => undefined
   backend.fetch = async () => {
     state.transcribed++
     if (delayMs) await Bun.sleep(delayMs)
@@ -1284,6 +1285,27 @@ test("live recognition starts only once a hold is confirmed, never for a plain s
     await waitRecording(s)
     expect(live.spawned).toBe(1)
     s.emit(key("space", "release", "kitty"))
+  } finally {
+    await teardown(s)
+  }
+})
+
+
+test("mid-sentence with a slow key repeat setting: the hold is still detected", async () => {
+  const voice = fakeVoice("and more")
+  backend.keyRepeatIntervalMs = () => 300
+  const s = await setup()
+  try {
+    await s.app.mockInput.typeText("fix")
+    await s.app.renderOnce()
+    s.emit(key("space", "press", "raw"))
+    await Bun.sleep(700)
+    for (let i = 0; i < 4; i++) {
+      s.emit(key("space", "press", "raw"))
+      await Bun.sleep(300)
+    }
+    expect(voice.spawned).toBe(1)
+    await wait(() => s.prompt.current.input === "fix and more", 4000)
   } finally {
     await teardown(s)
   }

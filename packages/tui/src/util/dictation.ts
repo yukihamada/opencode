@@ -306,6 +306,7 @@ export function readKeyRepeatDelay(
 
 let recorderCache: { done: boolean; device?: string; value?: Recorder } = { done: false }
 let repeatCache: { done: boolean; value?: number } = { done: false }
+let intervalCache: { done: boolean; value?: number } = { done: false }
 
 /// テストで録音と通信を差し替えるための入口。
 export const backend = {
@@ -328,6 +329,18 @@ export const backend = {
     if (!recorderCache.done || recorderCache.device !== device)
       recorderCache = { done: true, device, value: findRecorder(process.platform, commandExists, listWindowsMic, device) }
     return recorderCache.value
+  },
+  /// キーリピートの間隔(ミリ秒)。macOS は「キーのリピート」(KeyRepeat×15ms)。読めなければ undefined。
+  keyRepeatIntervalMs: () => {
+    if (intervalCache.done) return intervalCache.value
+    intervalCache = { done: true, value: undefined }
+    if (process.platform !== "darwin") return undefined
+    try {
+      const out = spawnSync("defaults", ["read", "-g", "KeyRepeat"], { encoding: "utf8", timeout: 1000 })
+      const value = Number(out.stdout?.trim())
+      if (out.status === 0 && Number.isFinite(value) && value > 0) intervalCache.value = value * 15
+    } catch {}
+    return intervalCache.value
   },
   /// macOS の「リピート入力認識までの時間」(ミリ秒)。読めなければ undefined。
   keyRepeatDelayMs: () => {
@@ -531,13 +544,14 @@ export class Recording {
           const lines = buffered.split("\n")
           buffered = lines.pop() ?? ""
           for (const line of lines) {
-            let value: { partial?: unknown; final?: unknown }
+            let value: { partial?: unknown; final?: unknown; error?: unknown }
             try {
               value = JSON.parse(line)
             } catch {
               continue
             }
             voiceDebug(`live: ${line}`)
+            if (value.error === "not authorized") mac.markLiveDenied()
             const text = typeof value.final === "string" ? value.final : typeof value.partial === "string" ? value.partial : undefined
             if (text === undefined || !text.trim()) continue
             this.liveText = text.trim()
@@ -801,7 +815,7 @@ export function describeVoice(
   english: boolean,
   keyLabel: string,
   holdKey?: HoldKey,
-  mac: { duck: boolean; live: boolean } = { duck: false, live: false },
+  mac: { duck: boolean; live: boolean; denied?: boolean } = { duck: false, live: false },
 ) {
   const text = (ja: string, en: string) => (english ? en : ja)
   const how =
@@ -825,6 +839,10 @@ export function describeVoice(
     ...(mac.live
       ? [text("話した言葉をこの Mac の中で認識して薄く表示します。確定の文字は離した後に入ります(voice.live: false で無効)", "Your words show faintly while you speak, recognized on this Mac; the final text comes after release (voice.live: false to disable)")]
       : []),
+    ...(mac.denied
+      ? [text("音声認識が許可されていないため、話しながらの表示は出ません(システム設定 → プライバシーとセキュリティ → 音声認識 で、このターミナルを許可)", "Live words are off because Speech Recognition isn't allowed (System Settings → Privacy & Security → Speech Recognition: allow this terminal)")]
+      : []),
+    text("文の途中で長押しした時は、「● 録音中」が出てから話してください(普通の空白と見分けるため少し待ちます)", "Mid-sentence, start speaking once \"● Listening\" appears (it waits briefly to tell a hold from a normal space)"),
     text(`自動送信: ${settings.autoSubmit ? "ON" : "OFF"}(/v auto on|off)`, `Auto-submit: ${settings.autoSubmit ? "on" : "off"} (/v auto on|off)`),
     privacyNotice(english),
   ].join("\n")

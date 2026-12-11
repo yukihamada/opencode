@@ -75,7 +75,7 @@ import {
   type VoiceCommand,
   type VoiceSettings,
 } from "../../util/dictation"
-import { liveReady, prepareLiveHelper, prepareVoiceMac, type Duck } from "../../util/dictation-mac"
+import { liveDeniedNow, liveReady, prepareLiveHelper, prepareVoiceMac, type Duck } from "../../util/dictation-mac"
 import { stopSpeaking } from "../../util/voice"
 import { spendLabel, startOfDay, todayCost, turnCostWithSubagents } from "../../util/spend"
 import { btwText, parseBtwCommand } from "../../util/btw"
@@ -953,6 +953,8 @@ export function Prompt(props: PromptProps) {
   const VOICE_KITTY_HOLD_MID_MS = 400
   // キーリピートが始まるまでの待ち時間。macOS の設定(リピート入力認識までの時間)+余裕。読めなければ 650ms。
   const voiceDoubleTapMs = () => Math.min(300, Math.max(60, (dictationBackend.keyRepeatDelayMs() ?? 400) * 0.8))
+  // 文の途中で「キーリピートの速さ」とみなす間隔の上限。設定のリピート間隔の1.6倍(150〜600ms)。
+  const voiceRepeatGapMax = () => Math.min(600, Math.max(150, (dictationBackend.keyRepeatIntervalMs() ?? 0) * 1.6))
   const voiceRepeatWait = () => Math.min(2500, Math.max(650, (dictationBackend.keyRepeatDelayMs() ?? 400) + 250))
   let voiceRecording: Recording | undefined
   let voiceSource: VoiceSource | undefined
@@ -1090,10 +1092,12 @@ export function Prompt(props: PromptProps) {
       onStop: () => {
         const pending = voiceDuck
         voiceDuck = undefined
-        void pending?.then((state) => {
-          voiceDuckState = undefined
-          return dictationBackend.restore(state)
-        })
+        // 戻し終えるまで記録を残す(その間に終了しても終了時の処理で戻せるように)。
+        void pending?.then((state) =>
+          dictationBackend.restore(state).finally(() => {
+            if (voiceDuckState === state) voiceDuckState = undefined
+          }),
+        )
       },
       onAutoStop: () => {
         clearInterval(voiceReleaseTimer)
@@ -1189,6 +1193,7 @@ export function Prompt(props: PromptProps) {
   function stashVoice() {
     const recording = voiceRecording
     if (!recording) return
+    voiceRemovedSpace = undefined
     voiceRecording = undefined
     voiceSource = undefined
     voiceConfirmed = false
@@ -1420,13 +1425,13 @@ export function Prompt(props: PromptProps) {
         }
         // 文の途中は、間を空けた2回の空白(字下げ等)を長押しと取り違えないよう、
         // キーリピートらしい速さ(150ms 以内)でもう1回来るまで待つ。
-        if (voicePending.midText && (voicePending.repeatAt === undefined || now - voicePending.repeatAt > 150)) {
+        if (voicePending.midText && (voicePending.repeatAt === undefined || now - voicePending.repeatAt > voiceRepeatGapMax())) {
           voicePending.repeatAt = now
           voicePending.swallowed = (voicePending.swallowed ?? 0) + 1
           voiceLastSpace = now
           // 次が来なければただの空白として入れる。
           clearTimeout(voicePending.timer)
-          voicePending.timer = setTimeout(() => resolvePendingAsTap(), 200)
+          voicePending.timer = setTimeout(() => resolvePendingAsTap(), voiceRepeatGapMax() + 50)
           return
         }
         // kitty 以外: 2回目のスペース(=キーリピート)が来たら長押し。
@@ -1570,6 +1575,7 @@ export function Prompt(props: PromptProps) {
       void DialogAlert.show(dialog, text("音声入力", "Voice input"), describeVoice(voiceSettings(), english(), voiceKeyLabel(), voiceHoldKey(), {
           duck: process.platform === "darwin" && voiceDuckKeep() < 1,
           live: tuiConfig.voice?.live !== false && liveReady(),
+          denied: process.platform === "darwin" && tuiConfig.voice?.live !== false && liveDeniedNow(),
         }))
       return
     }
