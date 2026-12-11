@@ -1039,3 +1039,28 @@ test("tap mode keeps Space as a plain space once the prompt has text", async () 
     await teardown(s)
   }
 })
+
+test("closing the consent dialog with Esc only skips this time; voice input stays on", async () => {
+  const voice = fakeVoice()
+  const s = await setup({ voice_input: { enabled: true } })
+  try {
+    s.emit(key("space", "press", "kitty"))
+    const start = Date.now()
+    while (!s.app.captureCharFrame().includes("音声入力を使いますか")) {
+      if (Date.now() - start > 5000) throw new Error("consent dialog did not appear\n" + s.app.captureCharFrame())
+      await Bun.sleep(20)
+      await s.app.renderOnce()
+    }
+    s.emit(key("space", "release", "kitty"))
+    await Bun.sleep(50)
+    s.emit(key("escape", "press", "kitty"))
+    await wait(() => s.ctx.dialog.stack.length === 0)
+    await Bun.sleep(100)
+    const saved = JSON.parse(await Bun.file(path.join(s.tmp.path, "kv.json")).text())
+    expect(saved.voice_input?.enabled).toBe(true)
+    expect(saved.voice_input_consent).toBeUndefined()
+    expect(voice.spawned).toBe(0)
+  } finally {
+    await teardown(s)
+  }
+})

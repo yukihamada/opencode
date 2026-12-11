@@ -1117,6 +1117,12 @@ export function Prompt(props: PromptProps) {
         setTimeout(() => startVoice(source), 0)
         return
       }
+      // Esc で閉じただけ(undefined)なら今回だけ見送る。オフにするのは「使わない」を選んだ時だけ
+      // (以前は Esc でも無効になり、長押しが黙って効かなくなっていた)。
+      if (ok === undefined) {
+        toast.show({ title: "🎤", message: text("今回は録音しません。次に長押しした時にもう一度聞きます", "Not recording this time. You'll be asked again next time"), variant: "info", duration: 4000 })
+        return
+      }
       kv.set("voice_input", { ...((kv.get("voice_input", {}) ?? {}) as object), enabled: false })
       toast.show({ title: "🎤", message: text("音声入力はオフのままです(/v on で使えます)", "Voice input stays off (/v on to enable)"), variant: "info", duration: 4000 })
     })
