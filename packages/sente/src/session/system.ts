@@ -27,6 +27,18 @@ import { PermissionV1 } from "@sente-ai/core/v1/permission"
 import { Config } from "@/config/config"
 import { PluginV2 } from "@sente-ai/core/plugin"
 
+// The 2026-12-12 daily run still spent 3 of 30 model steps on a todowrite call with nothing else:
+// the first step (registering the list "before" any work), a status flip before the commit, and the
+// final completion. Each one re-reads ~90k cached tokens for no progress, so the rules ask for
+// todowrite to ride along with a real tool call.
+export const WORK_TRACKING = [
+  `Work tracking rules:`,
+  `- When the user gives you a task, request, or instruction, register it with the todowrite tool in the same response as your first tool call for that work (status in_progress, then completed when done).`,
+  `- Break multi-step work into individual todo items so each unit of work is visible.`,
+  `- When you delegate work to a subagent via the task tool, make sure the delegated work is also captured as a todo item, and mark it completed only after the subagent's result is verified.`,
+  `- Keep the todo list current, but never spend a response on todowrite alone: send each status change together with the next real tool call, and mark the last item completed together with the final check, so the response after it can be your answer.`,
+].join("\n")
+
 export function provider(model: Provider.Model) {
   if (model.api.id.includes("muse")) {
     const name = model.api.id.includes("muse-glimmer") ? "Muse Glimmer" : "Muse Spark"
@@ -101,13 +113,7 @@ const layer = Layer.effect(
             `  Today's date: ${new Date().toDateString()}`,
             `</env>`,
           ].join("\n"),
-          [
-            `Work tracking rules:`,
-            `- When the user gives you a task, request, or instruction, register it with the todowrite tool before or while you work on it (status in_progress, then completed when done).`,
-            `- Break multi-step work into individual todo items so each unit of work is visible.`,
-            `- When you delegate work to a subagent via the task tool, make sure the delegated work is also captured as a todo item, and mark it completed only after the subagent's result is verified.`,
-            `- Keep the todo list current: update statuses as work progresses instead of leaving stale entries.`,
-          ].join("\n"),
+          WORK_TRACKING,
           references.length === 0
             ? undefined
             : [
