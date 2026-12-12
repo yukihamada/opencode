@@ -11,8 +11,12 @@ run-name: "sente release (${{ github.ref_name }})"
 # Release is an explicit, human-gated step:
 #   - Merging into `headless-model-fallback` does NOT publish anything.
 #   - A maintainer pushes a `sente-ship-*` tag (e.g. `sente-ship-20260930a`) on a
-#     commit that is already in `headless-model-fallback`, or runs this workflow
-#     manually (workflow_dispatch) from that branch.
+#     commit that is already in `headless-model-fallback`, then starts this workflow
+#     on that tag: `gh workflow run sente-release.yml --ref sente-ship-20260930a`.
+#     Running it from the branch itself also works.
+#     The tag push alone does not start a run: since 2026-12-07 runs started by a tag
+#     push got HTTP 403 from the release API despite `contents: write`, while
+#     workflow_dispatch runs (on the branch or on the same tag) publish normally.
 #   - The macOS arm64 binary must pass `--version` and `debug config` on a real
 #     Apple Silicon runner before anything is published.
 #   - Both the linux and the Apple Silicon binary must pass script/verify/release-e2e.py:
@@ -24,9 +28,6 @@ run-name: "sente release (${{ github.ref_name }})"
 #   - The publish job runs in the `sente-release` environment; add required
 #     reviewers there (Settings > Environments) for a second approval click.
 on:
-  push:
-    tags:
-      - "sente-ship-*"
   workflow_dispatch:
 
 concurrency:
