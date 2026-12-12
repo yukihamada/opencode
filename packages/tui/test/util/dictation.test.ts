@@ -535,3 +535,81 @@ test("the rate limit message follows the server's reason (count, 10-minute or da
     expect(result.type === "error" && result.message).toContain(expected)
   }
 })
+
+import { duck as macDuck, restore as macRestore, liveLocale } from "../../src/util/dictation-mac"
+
+test("duck lowers to the kept share and restore puts it back only if untouched (±1 allowed)", async () => {
+  let level: number | undefined = 60
+  const io = { get: async () => level, set: async (value: number) => void (level = value) }
+  const state = await macDuck(0.3, io, false)
+  expect(state).toEqual({ original: 60, ducked: 18 })
+  expect(level).toBe(18)
+  // 読み戻しが丸めで1ずれても戻す。
+  level = 17
+  await macRestore(state, io)
+  expect(level).toBe(60)
+  // 録音中に本人が音量を変えたら、その値を残す。
+  const again = await macDuck(0.3, io, false)
+  level = 35
+  await macRestore(again, io)
+  expect(level).toBe(35)
+  // 消音中・読めない時・下げる必要がない時は何もしない。
+  level = undefined
+  expect(await macDuck(0.3, io, false)).toBeUndefined()
+  level = 0
+  expect(await macDuck(0.3, io, false)).toBeUndefined()
+  level = 50
+  expect(await macDuck(1, io, false)).toBeUndefined()
+  expect(level).toBe(50)
+})
+
+test("duck records the value actually read back after setting it", async () => {
+  let level = 44
+  // 設定した値と読み戻す値がずれる機器(13 を設定すると 12 と読める)。
+  const io = { get: async () => level, set: async (value: number) => void (level = value === 13 ? 12 : value) }
+  const state = await macDuck(0.3, io, false)
+  expect(state).toEqual({ original: 44, ducked: 12 })
+  await macRestore(state, io)
+  expect(level).toBe(44)
+})
+
+test("liveLocale maps transcription codes to speech recognition locales", () => {
+  expect(liveLocale("ja")).toBe("ja-JP")
+  expect(liveLocale("en")).toBe("en-US")
+  expect(liveLocale(undefined)).toBe("")
+})
+
+
+test("releasing and holding again at once never takes the lowered volume as the original", async () => {
+  let level: number | undefined = 44
+  const slow = () => Bun.sleep(30)
+  const io = {
+    get: async () => (await slow(), level),
+    set: async (value: number) => (await slow(), void (level = value)),
+  }
+  const first = await macDuck(0.3, io, false)
+  // 離した直後(戻している最中)に押し直す。
+  const restoring = macRestore(first, io)
+  const second = macDuck(0.3, io, false)
+  await restoring
+  const state = await second
+  expect(state?.original).toBe(44)
+  await macRestore(state, io)
+  expect(level).toBe(44)
+})
+
+test("restoring while muted puts the level back but keeps the mute", async () => {
+  let level = 44
+  let muted = false
+  const io = {
+    get: async () => (muted ? undefined : level),
+    set: async (value: number) => void ((level = value), (muted = false)),
+    raw: async () => ({ level, muted }),
+    setMuted: async (value: number) => void ((level = value), (muted = true)),
+  }
+  const state = await macDuck(0.3, io, false)
+  muted = true
+  await macRestore(state, io)
+  expect(level).toBe(44)
+  expect(muted).toBe(true)
+})

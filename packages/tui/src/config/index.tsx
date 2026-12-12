@@ -60,7 +60,7 @@ export const Prompt = Schema.Struct({
 
 export const Voice = Schema.Struct({
   enabled: Schema.optional(Schema.Boolean).annotate({
-    description: "Start voice input with Space on an empty prompt (default: true on macOS). /v on|off overrides it",
+    description: "Start voice input by holding Space, even mid-sentence (default: true on macOS). /v on|off overrides it",
   }),
   mode: Schema.optional(Schema.Literals(["hold", "tap"])).annotate({
     description: "hold: hold Space to talk, release to insert. tap: tap Space to start, tap again to send",
@@ -74,7 +74,15 @@ export const Voice = Schema.Struct({
   }),
   hold_key: Schema.optional(Schema.String).annotate({
     description:
-      "Key to hold for dictation: space (default, empty prompt only), or e.g. f5, ctrl+k (works with text in the prompt). On macOS, alt+ keys need Option set as Meta in the terminal",
+      "Key to hold for dictation: space (default; in tap mode only on an empty prompt), or e.g. f5, ctrl+k (works with text in the prompt). On macOS, alt+ keys need Option set as Meta in the terminal",
+  }),
+  duck: Schema.optional(Schema.Union([Schema.Boolean, Schema.Number])).annotate({
+    description:
+      "Lower other sounds while recording (macOS): true (default) keeps 30% of the volume, a number 0-1 sets the share kept, false leaves the volume alone. Restored afterwards unless you changed it meanwhile",
+  }),
+  live: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Show your words live (not yet final) while you speak, using this Mac's on-device speech recognition (default: true on macOS). The final text still comes from transcription",
   }),
   device: Schema.optional(Schema.String).annotate({
     description: "Microphone to record from: macOS avfoundation index or name, Linux ALSA/Pulse device, Windows DirectShow device name. Default: system default (Windows: first device)",
