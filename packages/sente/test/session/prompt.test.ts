@@ -991,6 +991,54 @@ it.instance("loop continues when finish is tool-calls", () =>
   }),
 )
 
+it.instance("agents with a step limit see the remaining budget before it runs out", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), agent: { build: { steps: 4 } } }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const session = yield* sessions.create({
+      title: "Pinned",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    yield* prompt.prompt({
+      sessionID: session.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "hello" }],
+    })
+    yield* llm.tool("first", { value: "first" })
+    yield* llm.tool("second", { value: "second" })
+    yield* llm.text("done")
+
+    yield* prompt.loop({ sessionID: session.id })
+    const bodies = (yield* llm.hits).map((hit) => JSON.stringify(hit.body))
+    expect(bodies).toHaveLength(3)
+    expect(bodies[0]).toContain("Step budget: step 1 of 4. Tools stay available for 3 more steps")
+    expect(bodies[0]).not.toContain("Stop widening the investigation")
+    expect(bodies[1]).toContain("Step budget: step 2 of 4.")
+    expect(bodies[1]).toContain("Stop widening the investigation")
+    expect(bodies[2]).toContain("Tools stay available for 1 more step, including this one")
+    // The note rides only on the request it was made for.
+    expect(bodies[2]).not.toContain("step 2 of 4")
+    const stored = JSON.stringify(yield* sessions.messages({ sessionID: session.id }))
+    expect(stored).not.toContain("Step budget")
+  }),
+)
+
+it.instance("agents without a step limit get no budget note", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const session = yield* sessions.create({ title: "Pinned" })
+    yield* prompt.prompt({ sessionID: session.id, agent: "build", noReply: true, parts: [{ type: "text", text: "hello" }] })
+    yield* llm.text("world")
+
+    yield* prompt.loop({ sessionID: session.id })
+    expect(JSON.stringify((yield* llm.hits)[0]?.body)).not.toContain("Step budget")
+  }),
+)
+
 it.instance("workflow guard stops after three rejections and accepts a new request in the same session", () =>
   Effect.gen(function* () {
     const { directory } = yield* TestInstance

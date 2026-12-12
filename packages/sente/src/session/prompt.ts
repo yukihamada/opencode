@@ -1416,6 +1416,10 @@ const layer = Layer.effect(
                 messages: [
                   ...modelMsgs,
                   ...(isLastStep ? [{ role: "assistant" as const, content: MAX_STEPS_PROMPT }] : []),
+                  // Appended after the history and never stored, so the cached prefix stays intact.
+                  ...(!isLastStep && Number.isFinite(maxSteps)
+                    ? [{ role: "user" as const, content: stepBudget(step, maxSteps) }]
+                    : []),
                 ],
                 tools,
                 model,
@@ -1911,5 +1915,15 @@ export const node = LayerNode.make({
     BackgroundJob.node,
   ],
 })
+
+// An agent with a step limit otherwise learns about it only when tools are switched off.
+// Subagents asked for a quick check spent the whole budget exploring and then had to answer
+// mid-investigation (runs/20261213: persona-critic used 30 one-call steps and 293s on a diff review).
+function stepBudget(step: number, maxSteps: number) {
+  const left = maxSteps - step
+  const budget = `Step budget: step ${step} of ${maxSteps}. Tools stay available for ${left} more step${left === 1 ? "" : "s"}, including this one; on step ${maxSteps} they are switched off and you must answer from what you already have.`
+  if (left > Math.max(2, Math.ceil(maxSteps / 3))) return budget
+  return `${budget} Stop widening the investigation: make only the checks your answer still needs, put independent tool calls in this same response, and leave room to write the answer.`
+}
 
 export * as SessionPrompt from "./prompt"
