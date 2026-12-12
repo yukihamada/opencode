@@ -830,6 +830,18 @@ export const RunCommand = effectCmd({
           return false
         }
 
+        // A rejected request can report the same failure over HTTP and the event stream.
+        // In JSON mode the first route supplies both the record and the process exit code.
+        let requestRejected = false
+        let emittedSessionErrorCode: ExitCode | undefined
+        function reportRequestError(error: unknown) {
+          requestRejected = true
+          if (emittedSessionErrorCode !== undefined) return emittedSessionErrorCode
+          const code = exitCodeForError(error)
+          if (!emit("error", { error, exitCode: code })) UI.error(formatRunError(error))
+          return code
+        }
+
         // Consume one subscribed event stream for the active session and mirror it
         // to stdout/UI. `client` is passed explicitly because attach mode may
         // rebind the SDK to the session's directory after the subscription is
@@ -929,13 +941,18 @@ export const RunCommand = effectCmd({
             if (event.type === "session.error") {
               const props = event.properties
               if (props.sessionID !== sessionID || !props.error) continue
+              if (args.format === "json" && requestRejected) continue
               let err = String(props.error.name)
               if ("data" in props.error && props.error.data && "message" in props.error.data) {
                 err = String(props.error.data.message)
               }
               error = error ? error + EOL + err : err
-              code = code ?? exitCodeForError(props.error)
-              if (emit("error", { error: props.error, exitCode: exitCodeForError(props.error) })) continue
+              const eventCode = exitCodeForError(props.error)
+              code = code ?? eventCode
+              if (emit("error", { error: props.error, exitCode: eventCode })) {
+                emittedSessionErrorCode ??= eventCode
+                continue
+              }
               UI.error(err)
             }
 
@@ -1090,8 +1107,7 @@ export const RunCommand = effectCmd({
                 variant: args.variant,
               })
               if (result.error) {
-                const code = exitCodeForError(result.error)
-                if (!emit("error", { error: result.error, exitCode: code })) UI.error(formatRunError(result.error))
+                const code = reportRequestError(result.error)
                 process.exitCode = code
                 await release()
                 await record("error", formatRunError(result.error), typeof code === "number" ? code : 1)
@@ -1131,8 +1147,7 @@ export const RunCommand = effectCmd({
               parts: [...files, { type: "text", text: message }],
             })
             if (result.error) {
-              const code = exitCodeForError(result.error)
-              if (!emit("error", { error: result.error, exitCode: code })) UI.error(formatRunError(result.error))
+              const code = reportRequestError(result.error)
               process.exitCode = code
               await release()
               await record("error", formatRunError(result.error), typeof code === "number" ? code : 1)
