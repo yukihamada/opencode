@@ -156,16 +156,97 @@ describe("sente run (non-interactive subprocess)", () => {
 
         expect(result.exitCode).not.toBe(0)
         const events = sente.parseJsonEvents(result.stdout)
-        expect(events.map((event) => event.type)).toEqual(["error"])
         expect(events[0]).toEqual({
           type: "error",
           timestamp: expect.any(Number),
           sessionID: expect.any(String),
-          exitCode: expect.any(Number),
+          exitCode: result.exitCode,
           error: expect.any(Object),
         })
-        expect(result.stdout.split("\n").filter(Boolean)).toHaveLength(1)
+        expect(events).toHaveLength(1)
       }),
+    30_000,
+  )
+
+  cliIt.concurrent(
+    "--format json keeps one error and its exit code in either arrival order",
+    ({ home, sente }) => {
+      const run = Effect.fnUntraced(function* (first: "session event" | "HTTP response") {
+        const sessionID = "ses_test"
+        const error = { name: "ProviderAuthError", data: { message: "Test provider rejected credentials" } }
+        const requestError = { name: "UnknownError", data: { message: "Request failed" } }
+        const replied = Promise.withResolvers<void>()
+        const releasing = Promise.withResolvers<void>()
+        const server = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            Bun.serve({
+              hostname: "127.0.0.1",
+              port: 0,
+              async fetch(request) {
+                switch (new URL(request.url).pathname) {
+                  case "/session":
+                    return Response.json({ id: sessionID, directory: home })
+                  case "/config":
+                    return Response.json({})
+                  case "/event":
+                    if (first === "HTTP response") await releasing.promise
+                    return new Response(
+                      [
+                        { type: "session.error", properties: { sessionID, error } },
+                        {
+                          type: "permission.asked",
+                          properties: { id: "per_test", sessionID, permission: "test", patterns: ["test"] },
+                        },
+                      ]
+                        .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+                        .join(""),
+                      { headers: { "content-type": "text/event-stream" } },
+                    )
+                  case "/permission/per_test/reply":
+                    replied.resolve()
+                    return Response.json(true)
+                  case `/session/${sessionID}/message`:
+                    if (request.method === "GET") {
+                      // Cleanup starts after handling the HTTP failure. Let the event through before exiting.
+                      releasing.resolve()
+                      await replied.promise
+                      return Response.json([])
+                    }
+                    // The permission reply proves the CLI consumed the preceding SSE error.
+                    if (first === "session event") await replied.promise
+                    return Response.json(requestError, { status: 500 })
+                  default:
+                    return new Response(null, { status: 404 })
+                }
+              },
+            }),
+          ),
+          (server) =>
+            Effect.sync(() => {
+              replied.resolve()
+              releasing.resolve()
+              void server.stop(true)
+            }),
+        )
+        const result = yield* sente.run("trigger a rejected request", {
+          format: "json",
+          extraArgs: ["--attach", server.url.href],
+          env: { SENTE_SHELL_TIMEOUT_BACKGROUND: "0" },
+        })
+        const exitCode = first === "session event" ? ExitCode.Auth : ExitCode.Other
+        sente.expectExit(result, exitCode)
+        expect(sente.parseJsonEvents(result.stdout)).toEqual([
+          {
+            type: "error",
+            timestamp: expect.any(Number),
+            sessionID,
+            exitCode,
+            error: first === "session event" ? error : requestError,
+          },
+        ])
+      })
+      return Effect.forEach(["session event", "HTTP response"] as const, run, { discard: true })
+    },
     30_000,
   )
 
