@@ -7,7 +7,8 @@ import { ShellID } from "./shell/id"
 export const Parameters = Schema.Struct({
   job: Schema.String.annotate({ description: "Job ID of a bash command that moved to the background" }),
   timeout: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 3600 }))).annotate({
-    description: "Seconds to wait (default 570, max 3600); returns pending if it is still running",
+    description:
+      "SECONDS to wait (default 570, max 3600), unlike the bash timeout which is in milliseconds; returns pending if it is still running",
   }),
   stop: Schema.optional(Schema.Boolean).annotate({ description: "Stop the command instead of waiting" }),
 })

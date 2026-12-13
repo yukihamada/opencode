@@ -25,7 +25,7 @@ exports[`tool parameters JSON Schema (wire shape) bash 1`] = `
       "type": "string",
     },
     "timeout": {
-      "description": "Optional timeout in milliseconds",
+      "description": "Optional timeout in MILLISECONDS, not seconds (e.g. 600000 = 10 minutes for a test suite or build). The wait tool's timeout is in seconds; do not copy values between them.",
       "exclusiveMinimum": 0,
       "maximum": 9007199254740991,
       "minimum": -9007199254740991,
