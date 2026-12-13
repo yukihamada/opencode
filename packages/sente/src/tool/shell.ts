@@ -784,6 +784,7 @@ export const ShellTool = Tool.define(
               }
               const result = yield* format(null, [
                 `The command did not finish within its timeout of ${input.timeout} ms. It was NOT killed: it keeps running in the background as job ${info.id}${known ? ` (PID ${pid})` : ""}.`,
+                ...[ShellPrompt.timeoutUnitHint(input.timeout)].filter((line) => line !== undefined),
                 `Output keeps streaming to: ${file}`,
                 mustWait
                   ? `This session ends when you finish your reply, and the command is stopped then. Before you finish, call the wait tool with job "${info.id}"; if it returns pending, call it again until the job has finished.`
@@ -827,6 +828,8 @@ export const ShellTool = Tool.define(
               meta.push(
                 `shell tool terminated command after exceeding timeout ${input.timeout} ms. If this command is expected to take longer and is not waiting for interactive input, retry with a larger timeout value in milliseconds.`,
               )
+              const hint = ShellPrompt.timeoutUnitHint(input.timeout)
+              if (hint) meta.push(hint)
             }
             if (aborted) meta.push("User aborted the command")
             // Stop the reader and close the spill file before reading what was captured.

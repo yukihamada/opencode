@@ -15,7 +15,10 @@ export type Limits = {
 export function parameterSchema() {
   return Schema.Struct({
     command: Schema.String.annotate({ description: "The command to execute" }),
-    timeout: Schema.optional(PositiveInt).annotate({ description: "Optional timeout in milliseconds" }),
+    timeout: Schema.optional(PositiveInt).annotate({
+      description:
+        "Optional timeout in MILLISECONDS, not seconds (e.g. 600000 = 10 minutes for a test suite or build). The wait tool's timeout is in seconds; do not copy values between them.",
+    }),
     workdir: Schema.optional(Schema.String).annotate({
       description: `The working directory to run the command in. Defaults to the current directory. Use this instead of 'cd' commands.`,
     }),
@@ -256,6 +259,17 @@ function profile(name: string, platform: NodeJS.Platform, limits: Limits, timeou
 ## Summary
 <1-3 bullet points>`,
   }
+}
+
+/**
+ * 20261214 daily run: Sente passed `timeout: 1000` to three ~100 s commands (test suite, typecheck),
+ * apparently meaning seconds as in the wait tool, so each moved to the background after 1 s and the
+ * run spent eight wait calls polling them. A timeout this short for a real command is almost always a
+ * unit slip; say so where the model reads the outcome.
+ */
+export function timeoutUnitHint(timeoutMs: number) {
+  if (timeoutMs >= 10_000) return undefined
+  return `Note: the timeout is in milliseconds, so ${timeoutMs} means ${timeoutMs / 1000} s (the wait tool counts seconds; this one does not). For a test suite, build or install, pass a value such as 600000 (10 minutes).`
 }
 
 /** The timeout bullet of every shell profile. */

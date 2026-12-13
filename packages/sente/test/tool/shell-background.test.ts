@@ -15,7 +15,8 @@ import { Plugin } from "../../src/plugin"
 import { MessageID, SessionID } from "../../src/session/schema"
 import { ShellTool } from "../../src/tool/shell"
 import type { TaskPromptOps } from "../../src/tool/task"
-import { WaitTool } from "../../src/tool/wait"
+import { Parameters, WaitTool } from "../../src/tool/wait"
+import { ToolJsonSchema } from "../../src/tool/json-schema"
 import { ShellBackground } from "../../src/tool/shell/background"
 import { ShellPrompt } from "../../src/tool/shell/prompt"
 import { provideInstance, testInstanceStoreLayer, tmpdirScoped } from "../fixture/fixture"
@@ -123,6 +124,8 @@ describe.skipIf(process.platform === "win32")("tool.shell timeout → background
           expect(result.output).toContain(`job "${meta.jobId}"`)
           expect(result.output).not.toContain("terminated command")
           expect(alive(meta.pid!)).toBe(true)
+          // 300 ms is far too short for a real command: the result must point out the unit.
+          expect(result.output).toContain("the timeout is in milliseconds, so 300 means 0.3 s")
 
           const job = yield* jobs.get(meta.jobId!)
           expect(job?.status).toBe("running")
@@ -744,6 +747,24 @@ describe("shell tool description", () => {
       expect(note).not.toContain("kind")
       expect(note).toContain("notification")
       expect(note).toContain("offered once such a job exists")
+    }),
+  )
+
+  // 20261214 daily run: Sente passed `timeout: 1000` (meaning seconds, as in the wait tool) to a
+  // ~100 s test run and a typecheck, so both went to the background after 1 s and it polled with
+  // eight wait calls. Both parameter descriptions must name their own unit and the other tool's.
+  it.effect("bash and wait timeouts each state their unit against the other", () =>
+    Effect.sync(() => {
+      const shell = JSON.stringify(ToolJsonSchema.fromSchema(ShellPrompt.Parameters))
+      const wait = JSON.stringify(ToolJsonSchema.fromSchema(Parameters))
+      expect(shell).toContain("MILLISECONDS, not seconds")
+      expect(shell).toContain("wait tool's timeout is in seconds")
+      expect(wait).toContain("SECONDS to wait")
+      expect(wait).toContain("bash timeout which is in milliseconds")
+      expect(ShellPrompt.timeoutUnitHint(1000)).toContain("1000 means 1 s")
+      expect(ShellPrompt.timeoutUnitHint(9_999)).toBeDefined()
+      expect(ShellPrompt.timeoutUnitHint(10_000)).toBeUndefined()
+      expect(ShellPrompt.timeoutUnitHint(120_000)).toBeUndefined()
     }),
   )
 
