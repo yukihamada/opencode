@@ -614,7 +614,11 @@ function hit(url: string, body: unknown) {
 
 function isTitleRequest(body: unknown): boolean {
   if (!body || typeof body !== "object") return false
-  return JSON.stringify(body).includes("Generate a title for this conversation")
+  const payload = JSON.stringify(body)
+  return (
+    payload.includes("Generate a short title for this session. The title states the session's GOAL") ||
+    payload.includes("Generate a title for this conversation")
+  )
 }
 
 namespace TestLLMServer {
@@ -682,8 +686,7 @@ export class TestLLMServer extends Context.Service<TestLLMServer, TestLLMServer.
         const body = yield* req.json.pipe(Effect.orElseSucceed(() => ({})))
         const current = hit(req.originalUrl, body)
         if (isTitleRequest(body)) {
-          hits = [...hits, current]
-          yield* notify()
+          // Background titling must not consume a scripted reply or wake a waiter for a conversation turn.
           const auto: Sse = { type: "sse", head: [role()], tail: [textLine("E2E Title"), finishLine("stop")] }
           if (mode === "responses") return send(responses(auto, modelFrom(body)))
           return send(auto)
