@@ -29,6 +29,27 @@ describe("SessionModelFallback", () => {
     expect(SessionRetry.retryable(api({ statusCode: 503, message: "Service Unavailable" }), "teai")).toBeDefined()
   })
 
+  // Text teai returned on 2026-12-15 for openai/gpt-6.2-sol: every route refused for a reason that
+  // does not pass in seconds, yet "Retry shortly" made each prompt wait ~64 s for 6 sure failures.
+  const NO_ROUTE =
+    "Generation did not complete: Same model openai/gpt-6.2-sol failed; no model substitution: openrouter attempt 1: API error (402): Upstream billing unavailable; groq attempt 2: API error (404): Upstream rejected the request: model not available at this provider. Retry shortly."
+
+  test("every upstream route refusing (billing, key, model not offered) counts as blocked", () => {
+    expect(SessionModelFallback.blocked(new NamedError.Unknown({ message: NO_ROUTE }).toObject())).toBe(true)
+    expect(SessionModelFallback.blocked(api({ isRetryable: true, message: NO_ROUTE }))).toBe(true)
+    expect(SessionRetry.retryable(new NamedError.Unknown({ message: NO_ROUTE }).toObject(), "teai")).toBeUndefined()
+  })
+
+  test("a route that may recover soon keeps the in-stream retry", () => {
+    const mixed = NO_ROUTE.replace("API error (404)", "API error (503)")
+    const unknown = "Generation did not complete: Same model x/y failed; no model substitution. Retry shortly."
+    const single = "Generation did not complete: API error (404): Upstream rejected the request. Retry shortly."
+    for (const message of [mixed, unknown, single]) {
+      expect(SessionModelFallback.blocked(new NamedError.Unknown({ message }).toObject())).toBe(false)
+      expect(SessionRetry.retryable(new NamedError.Unknown({ message }).toObject(), "teai")).toBeDefined()
+    }
+  })
+
   test("family is the vendor prefix", () => {
     expect(SessionModelFallback.family("anthropic/claude-sonnet-5")).toBe("anthropic")
     expect(SessionModelFallback.family("z-ai/glm-5.3-flash")).toBe("z-ai")
