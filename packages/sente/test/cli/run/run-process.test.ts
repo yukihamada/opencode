@@ -610,4 +610,221 @@ describe("sente run (non-interactive subprocess)", () => {
       }),
     60_000,
   )
+
+  // Each `sente.run` spawns a distinct subprocess; the memory store is shared
+  // across them under the same isolated home, so a note saved in one run is
+  // recalled in the next. Disabling the flag afterwards must stop recall.
+  cliIt.concurrent(
+    "remembers a note in one subprocess and recalls it in the next, then stops when disabled",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        const enabled = { SENTE_EXPERIMENTAL_MEMORY: "1" }
+        yield* llm.push(reply().tool("memory", { text: "build with bun test" }).text("noted"))
+        const first = yield* sente.run("remember the build command", {
+          permission: { memory: "allow" },
+          env: enabled,
+        })
+        sente.expectExit(first, 0)
+
+        yield* llm.reset
+        yield* llm.text("recalled")
+        const second = yield* sente.run("what is the build command", { env: enabled })
+        sente.expectExit(second, 0)
+        const recalled = JSON.stringify(yield* llm.inputs)
+        expect(recalled).toContain("<project_memory>")
+        expect(recalled).toContain("build with bun test")
+
+        yield* llm.reset
+        yield* llm.text("plain")
+        const third = yield* sente.run("what is the build command", { env: { SENTE_EXPERIMENTAL_MEMORY: "0" } })
+        sente.expectExit(third, 0)
+        const disabled = JSON.stringify(yield* llm.inputs)
+        expect(disabled).not.toContain("<project_memory>")
+        expect(disabled).not.toContain("build with bun test")
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "isolates memory per workspace directory",
+    ({ home, llm, sente }) =>
+      Effect.gen(function* () {
+        const enabled = { SENTE_EXPERIMENTAL_MEMORY: "1" }
+        yield* Effect.promise(() => Bun.write(`${home}/ws1/.keep`, ""))
+        yield* Effect.promise(() => Bun.write(`${home}/ws2/.keep`, ""))
+        yield* llm.push(reply().tool("memory", { text: "note for workspace one" }).text("noted"))
+        const first = yield* sente.run("remember this", {
+          permission: { memory: "allow" },
+          env: enabled,
+          extraArgs: ["--dir", `${home}/ws1`],
+        })
+        sente.expectExit(first, 0)
+
+        // Confirm the note really landed in ws1 before checking it stays out of ws2.
+        yield* llm.reset
+        yield* llm.text("recalled")
+        const same = yield* sente.run("what do you remember", { env: enabled, extraArgs: ["--dir", `${home}/ws1`] })
+        sente.expectExit(same, 0)
+        expect(JSON.stringify(yield* llm.inputs)).toContain("note for workspace one")
+
+        yield* llm.reset
+        yield* llm.text("plain")
+        const other = yield* sente.run("what do you remember", {
+          env: enabled,
+          extraArgs: ["--dir", `${home}/ws2`],
+        })
+        sente.expectExit(other, 0)
+        expect(JSON.stringify(yield* llm.inputs)).not.toContain("note for workspace one")
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "does not offer or recall memory when it is disabled",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        yield* llm.text("plain")
+        const result = yield* sente.run("say hi")
+        sente.expectExit(result, 0)
+        const input = JSON.stringify(yield* llm.inputs)
+        expect(input).not.toContain("<project_memory>")
+        expect(input).not.toContain('"memory"')
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "does not recall memory for the plan agent even with a stored note",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        const enabled = { SENTE_EXPERIMENTAL_MEMORY: "1" }
+        yield* llm.push(reply().tool("memory", { text: "plan should not see this" }).text("noted"))
+        const saved = yield* sente.run("remember this", { permission: { memory: "allow" }, env: enabled })
+        sente.expectExit(saved, 0)
+
+        yield* llm.reset
+        yield* llm.text("planned")
+        const plan = yield* sente.run("what do you remember", {
+          env: { ...enabled, SENTE_EXPERIMENTAL_PLAN_MODE: "1" },
+          extraArgs: ["--agent", "plan"],
+        })
+        sente.expectExit(plan, 0)
+        const input = JSON.stringify(yield* llm.inputs)
+        expect(input).not.toContain("<project_memory>")
+        expect(input).not.toContain("plan should not see this")
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "drops recalled memory when the data policy would block it",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        const enabled = { SENTE_EXPERIMENTAL_MEMORY: "1" }
+        yield* llm.push(reply().tool("memory", { text: "secret token=abcdef" }).text("noted"))
+        const saved = yield* sente.run("remember this", { permission: { memory: "allow" }, env: enabled })
+        sente.expectExit(saved, 0)
+
+        yield* llm.reset
+        yield* llm.text("plain")
+        const config = JSON.stringify({
+          ...testProviderConfig(llm.url),
+          dataPolicy: { mode: "block", denyPatterns: ["token=\\w+"] },
+        })
+        const blocked = yield* sente.run("what do you remember", {
+          env: { ...enabled, SENTE_CONFIG_CONTENT: config },
+        })
+        sente.expectExit(blocked, 0)
+        const input = JSON.stringify(yield* llm.inputs)
+        expect(input).not.toContain("<project_memory>")
+        expect(input).not.toContain("secret token")
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "masks recalled memory under a newly enabled data policy",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        const enabled = { SENTE_EXPERIMENTAL_MEMORY: "1" }
+        yield* llm.push(reply().tool("memory", { text: "run with token=abcdef" }).text("noted"))
+        const saved = yield* sente.run("remember this", { permission: { memory: "allow" }, env: enabled })
+        sente.expectExit(saved, 0)
+
+        yield* llm.reset
+        yield* llm.text("recalled")
+        const config = JSON.stringify({
+          ...testProviderConfig(llm.url),
+          dataPolicy: { mode: "warn", maskPatterns: [{ pattern: "token=\\w+", replacement: "token=[MASKED]" }] },
+        })
+        const recalled = yield* sente.run("what do you remember", { env: { ...enabled, SENTE_CONFIG_CONTENT: config } })
+        sente.expectExit(recalled, 0)
+        const input = JSON.stringify(yield* llm.inputs)
+        expect(input).toContain("<project_memory>")
+        expect(input).toContain("token=[MASKED]")
+        expect(input).not.toContain("token=abcdef")
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "refuses to save a note the data policy would block",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        const enabled = { SENTE_EXPERIMENTAL_MEMORY: "1" }
+        // Embed the permission in the config JSON: opts.permission would make
+        // the harness rebuild SENTE_CONFIG_CONTENT and drop dataPolicy.
+        const config = JSON.stringify({
+          ...testProviderConfig(llm.url),
+          permission: { memory: "allow" },
+          dataPolicy: { mode: "block", denyPatterns: ["token=\\w+"] },
+        })
+        yield* llm.push(reply().tool("memory", { text: "secret token=abcdef" }).text("noted"))
+        const saved = yield* sente.run("remember this", {
+          env: { ...enabled, SENTE_CONFIG_CONTENT: config },
+        })
+        sente.expectExit(saved, 0)
+
+        // The blocked note never reached the store, so a later recall without the
+        // policy cannot surface it either.
+        yield* llm.reset
+        yield* llm.text("plain")
+        const recalled = yield* sente.run("what do you remember", { env: enabled })
+        sente.expectExit(recalled, 0)
+        const input = JSON.stringify(yield* llm.inputs)
+        expect(input).not.toContain("<project_memory>")
+        expect(input).not.toContain("secret token")
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "stores the masked form of a note the data policy masks",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        const enabled = { SENTE_EXPERIMENTAL_MEMORY: "1" }
+        const config = JSON.stringify({
+          ...testProviderConfig(llm.url),
+          permission: { memory: "allow" },
+          dataPolicy: {
+            mode: "warn",
+            maskPatterns: [{ pattern: "token=\\w+", replacement: "token=[MASKED]" }],
+          },
+        })
+        yield* llm.push(reply().tool("memory", { text: "run with token=abcdef" }).text("noted"))
+        const saved = yield* sente.run("remember this", {
+          env: { ...enabled, SENTE_CONFIG_CONTENT: config },
+        })
+        sente.expectExit(saved, 0)
+
+        yield* llm.reset
+        yield* llm.text("recalled")
+        const recalled = yield* sente.run("what do you remember", { env: enabled })
+        sente.expectExit(recalled, 0)
+        const input = JSON.stringify(yield* llm.inputs)
+        expect(input).toContain("token=[MASKED]")
+        expect(input).not.toContain("token=abcdef")
+      }),
+    60_000,
+  )
 })

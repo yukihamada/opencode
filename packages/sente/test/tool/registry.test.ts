@@ -96,6 +96,14 @@ const withEmptyCodeMode = testEffect(
 )
 const withBrokenPlugin = testEffect(LayerNode.compile(root, [...replacements, [Plugin.node, brokenPluginLayer]]))
 
+// Memory is opt-in; the tool only enters the registry when the flag is set.
+const withMemory = testEffect(
+  LayerNode.compile(root, [
+    [Config.node, configLayer],
+    [RuntimeFlags.node, RuntimeFlags.layer({ experimentalMemory: true })],
+  ]),
+)
+
 afterEach(async () => {
   await disposeAllInstances()
 })
@@ -194,6 +202,55 @@ describe("tool.registry", () => {
 
       expect(task?.jsonSchema).toBeDefined()
       expect((task?.jsonSchema?.properties as Record<string, unknown> | undefined)?.background).toBeUndefined()
+    }),
+  )
+
+  withMemory.instance("offers the memory tool to a root non-plan session when enabled", () =>
+    Effect.gen(function* () {
+      const registry = yield* ToolRegistry.Service
+      const agent = yield* Agent.Service
+      const build = yield* agent.get("build")
+      if (!build) throw new Error("build agent not found")
+      const ids = (yield* registry.tools({
+        providerID: ProviderV2.ID.sente,
+        modelID: ModelV2.ID.make("test"),
+        agent: build,
+        sessionID: "ses_root",
+      })).map((tool) => tool.id)
+      expect(ids).toContain("memory")
+    }),
+  )
+
+  withMemory.instance("hides the memory tool from a subagent session", () =>
+    Effect.gen(function* () {
+      const registry = yield* ToolRegistry.Service
+      const agent = yield* Agent.Service
+      const build = yield* agent.get("build")
+      if (!build) throw new Error("build agent not found")
+      const ids = (yield* registry.tools({
+        providerID: ProviderV2.ID.sente,
+        modelID: ModelV2.ID.make("test"),
+        agent: build,
+        sessionID: "ses_child",
+        subagent: true,
+      })).map((tool) => tool.id)
+      expect(ids).not.toContain("memory")
+    }),
+  )
+
+  withMemory.instance("hides the memory tool from the plan agent", () =>
+    Effect.gen(function* () {
+      const registry = yield* ToolRegistry.Service
+      const agent = yield* Agent.Service
+      const plan = yield* agent.get("plan")
+      if (!plan) throw new Error("plan agent not found")
+      const ids = (yield* registry.tools({
+        providerID: ProviderV2.ID.sente,
+        modelID: ModelV2.ID.make("test"),
+        agent: plan,
+        sessionID: "ses_root",
+      })).map((tool) => tool.id)
+      expect(ids).not.toContain("memory")
     }),
   )
 

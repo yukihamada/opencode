@@ -13,6 +13,8 @@ import { TaskTool } from "./task"
 import { WaitTool } from "./wait"
 import { Database } from "@sente-ai/core/database/database"
 import { TodoWriteTool } from "./todo"
+import { MemoryTool } from "./memory"
+import { Memory } from "@/session/memory"
 import { WebFetchTool } from "./webfetch"
 import { WriteTool } from "./write"
 import { InvalidTool } from "./invalid"
@@ -81,6 +83,8 @@ export interface Interface {
     permission?: PermissionV1.Ruleset
     /** Lets session-dependent tools (wait) appear only where they apply. */
     sessionID?: string
+    /** True when the session is a subagent child; memory is root-only. */
+    subagent?: boolean
   }) => Effect.Effect<Tool.Def[]>
 }
 
@@ -114,6 +118,7 @@ const layer = Layer.effect(
     const greptool = yield* GrepTool
     const patchtool = yield* ApplyPatchTool
     const skilltool = yield* SkillTool
+    const memorytool = yield* MemoryTool
     const agent = yield* Agent.Service
     const codeMode = flags.experimentalCodeMode ? yield* Effect.promise(() => import("./code-mode")) : undefined
     const codeModeTool = codeMode ? yield* codeMode.CodeModeTool : undefined
@@ -224,6 +229,7 @@ const layer = Layer.effect(
           lsp: Tool.init(lsptool),
           plan: Tool.init(plan),
           wait: Tool.init(waittool),
+          memory: Tool.init(memorytool),
           ...(codeModeTool ? { execute: Tool.init(codeModeTool) } : {}),
         })
 
@@ -249,6 +255,7 @@ const layer = Layer.effect(
             ...(tool.execute ? [tool.execute] : []),
             ...(flags.experimentalLspTool ? [tool.lsp] : []),
             ...(flags.experimentalPlanMode && flags.client === "cli" ? [tool.plan] : []),
+            ...(flags.experimentalMemory ? [tool.memory] : []),
           ],
           task: tool.task,
           read: tool.read,
@@ -298,8 +305,11 @@ const layer = Layer.effect(
         (yield* background.list()).some(
           (job) => job.type === ShellTool.id && job.metadata?.sessionId === input.sessionID,
         )
+      // Only root sessions outside plan mode may write project memory.
+      const memoryAllowed = input.agent.name !== "plan" && input.subagent !== true
       const filtered = (yield* all()).filter((tool) => {
         if (tool.id === WaitTool.id) return waitable
+        if (tool.id === MemoryTool.id) return memoryAllowed
         if (tool.id === WebSearchTool.id) {
           return webSearchEnabled(input.providerID, { exa: flags.enableExa, parallel: flags.enableParallel })
         }
@@ -456,6 +466,7 @@ export const node = LayerNode.make({
     Format.node,
     Truncate.node,
     RuntimeFlags.node,
+    Memory.node,
     MCP.node,
     Database.node,
     Ripgrep.node,

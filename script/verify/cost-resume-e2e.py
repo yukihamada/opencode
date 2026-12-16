@@ -33,18 +33,28 @@ class Fake:
         self.lock = threading.Lock()
         self.reset()
 
-    def reset(self, fail=0, status=503, todo=False, hold=0.0, todo_prompt_tokens=197665):
+    def reset(self, fail=0, status=503, todo=False, hold=0.0, todo_prompt_tokens=197665, memory=None,
+              memory_by_prompt=None, task=None):
         with self.lock:
             self.fail = fail  # main calls to fail before succeeding (-1 = always)
             self.status = status
             self.todo = todo  # first main call answers with a todowrite tool call
             self.todo_prompt_tokens = todo_prompt_tokens
+            self.memory = memory  # first main call answers with a memory tool call holding this text
+            # Per-prompt notes: {substring: note}. The first main call whose messages contain a
+            # substring answers with a memory tool call holding that note, once. This lets two
+            # real processes saving different notes concurrently each get their own note.
+            self.memory_by_prompt = dict(memory_by_prompt or {})
+            self.consumed = set()  # substrings already answered, so a tool-result call is not re-triggered
+            self.task = task  # first main call answers with a task tool call (dict of task args)
             self.hold = hold  # seconds to keep each successful main call open
             self.main = 0
             self.other = 0
+            self.requests = []  # request bodies, so a case can inspect what the model was sent
 
     def plan(self, body):
         with self.lock:
+            self.requests.append(body)
             if not body.get("tools"):
                 self.other += 1
                 return ("text", "check")
@@ -56,7 +66,36 @@ class Fake:
             if self.todo:
                 self.todo = False
                 return ("todo", self.todo_prompt_tokens)
+            if self.memory_by_prompt:
+                # Match against the user text in this request; answer once per substring.
+                text = json.dumps(body.get("messages", []), ensure_ascii=False)
+                for needle, note in self.memory_by_prompt.items():
+                    if needle in text and needle not in self.consumed:
+                        self.consumed.add(needle)
+                        return ("memory", note)
+            if self.memory:
+                note = self.memory
+                self.memory = None
+                return ("memory", note)
+            if self.task:
+                task = self.task
+                self.task = None
+                return ("task", task)
             return ("text", OK_TEXT)
+
+    def last_messages(self):
+        """JSON of the most recent request's messages (what the model actually saw)."""
+        with self.lock:
+            return json.dumps(self.requests[-1].get("messages", []) if self.requests else [], ensure_ascii=False)
+
+    def main_messages(self):
+        """JSON list of messages for every main call (a request that carried tools)."""
+        with self.lock:
+            return [
+                json.dumps(body.get("messages", []), ensure_ascii=False)
+                for body in self.requests
+                if body.get("tools")
+            ]
 
 
 def handler(fake):
@@ -90,6 +129,18 @@ def handler(fake):
                     {"content": "結果を報告する", "status": "pending", "priority": "medium"},
                 ]
                 call = {"index": 0, "id": "call_todo", "type": "function", "function": {"name": "todowrite", "arguments": json.dumps({"todos": todos}, ensure_ascii=False)}}
+                chunks = [
+                    {**base, "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [call]}, "finish_reason": None}]},
+                    {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                ]
+            elif kind == "memory":
+                call = {"index": 0, "id": "call_memory", "type": "function", "function": {"name": "memory", "arguments": json.dumps({"text": value}, ensure_ascii=False)}}
+                chunks = [
+                    {**base, "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [call]}, "finish_reason": None}]},
+                    {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                ]
+            elif kind == "task":
+                call = {"index": 0, "id": "call_task", "type": "function", "function": {"name": "task", "arguments": json.dumps(value, ensure_ascii=False)}}
                 chunks = [
                     {**base, "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [call]}, "finish_reason": None}]},
                     {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
