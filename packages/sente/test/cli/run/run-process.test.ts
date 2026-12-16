@@ -646,6 +646,28 @@ describe("sente run (non-interactive subprocess)", () => {
   )
 
   cliIt.concurrent(
+    "requests permission by default and does not save a declined project note",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        const env = { SENTE_EXPERIMENTAL_MEMORY: "1" }
+        const note = "keep the build command unchanged"
+        yield* llm.push(reply().tool("memory", { text: note }).text("continued"))
+        const declined = yield* sente.run("remember this", { env })
+        sente.expectExit(declined, 0)
+        expect(declined.stderr).toContain("permission requested: memory")
+
+        yield* llm.reset
+        yield* llm.text("no note")
+        const recalled = yield* sente.run("what do you remember", { env })
+        sente.expectExit(recalled, 0)
+        const input = JSON.stringify(yield* llm.inputs)
+        expect(input).not.toContain("<project_memory>")
+        expect(input).not.toContain(note)
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
     "isolates memory per workspace directory",
     ({ home, llm, sente }) =>
       Effect.gen(function* () {
