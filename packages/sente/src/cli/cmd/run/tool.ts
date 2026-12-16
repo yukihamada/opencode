@@ -30,6 +30,7 @@ import type { ReadTool } from "@/tool/read"
 import type { SkillTool } from "@/tool/skill"
 import type { TaskTool } from "@/tool/task"
 import type { TodoWriteTool } from "@/tool/todo"
+import type { MemoryTool } from "@/tool/memory"
 import type { WebFetchTool } from "@/tool/webfetch"
 import { webSearchProviderLabel, type WebSearchTool } from "@/tool/websearch"
 import type { WriteTool } from "@/tool/write"
@@ -110,6 +111,7 @@ type ToolDefs = {
   websearch: typeof WebSearchTool
   skill: typeof SkillTool
   plan_exit: typeof PlanExitTool
+  memory: typeof MemoryTool
 }
 
 type ToolName = keyof ToolDefs
@@ -397,6 +399,23 @@ function runSkill(p: ToolProps<typeof SkillTool>): ToolInline {
   return {
     icon: "→",
     title: `Skill "${p.input.name ?? ""}"`,
+  }
+}
+
+function runMemory(p: ToolProps<typeof MemoryTool>): ToolInline {
+  return {
+    icon: "◇",
+    title: p.metadata.saved ? "Remembered" : "Memory not saved",
+  }
+}
+
+function permMemory(p: ToolPermissionProps<typeof MemoryTool>): ToolPermissionInfo {
+  // The note is already sanitized by the tool before it reaches this request.
+  const note = text(dict(p.metadata).note)
+  return {
+    icon: "◇",
+    title: "Save to project memory",
+    lines: note ? [`Note: ${note}`] : [],
   }
 }
 
@@ -1233,6 +1252,17 @@ const TOOL_RULES = {
     scroll: {
       start: () => "",
     },
+  },
+  memory: {
+    view: {
+      output: false,
+      final: false,
+    },
+    run: runMemory,
+    scroll: {
+      start: () => "",
+    },
+    permission: permMemory,
   },
 } as const satisfies ToolRegistry
 
