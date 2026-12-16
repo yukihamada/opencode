@@ -1348,7 +1348,7 @@ const layer = Layer.effect(
               sessionID,
               model,
               resumes: (error) =>
-                resumeWait(error) !== undefined || (SessionModelFallback.blocked(error) && !fallbackExhausted),
+                resumeWait(error) !== undefined || (SessionModelFallback.switchable(error) && !fallbackExhausted),
             })
             .pipe(Effect.onInterrupt(() => finalizeInterruptedAssistant))
 
@@ -1535,9 +1535,10 @@ const layer = Layer.effect(
               }
             }
 
-            if (result === "stop" && SessionModelFallback.blocked(handle.message.error)) {
-              // The upstream account behind this model is blocked (balance or key). Retrying the same
-              // model cannot help, so continue on another configured model from a different family.
+            if (result === "stop" && SessionModelFallback.switchable(handle.message.error)) {
+              // The upstream account behind this model is blocked (balance or key), or teai kept blocking
+              // its output. Retrying the same model cannot help, so continue on another configured model
+              // from a different family.
               blockedFamilies.add(SessionModelFallback.family(model.api.id))
               const cfg = yield* config.get()
               let next: { providerID: ProviderV2.ID; modelID: ModelV2.ID; label: string } | undefined
@@ -1556,15 +1557,17 @@ const layer = Layer.effect(
               }
               if (next) {
                 fallback = { providerID: next.providerID, modelID: next.modelID }
+                const output = SessionModelFallback.outputBlocked(handle.message.error)
                 yield* Effect.logWarning("model fallback after upstream account block", {
                   "session.id": sessionID,
                   from: model.api.id,
                   to: next.label,
+                  reason: output ? "output_blocked" : "upstream_blocked",
                 })
                 yield* status.set(sessionID, {
                   type: "retry",
                   attempt: 1,
-                  message: SessionModelFallback.note(model.api.id, next.label, ProviderQuota.language()),
+                  message: SessionModelFallback.note(model.api.id, next.label, ProviderQuota.language(), output),
                   next: Date.now(),
                 })
                 return "continue" as const
