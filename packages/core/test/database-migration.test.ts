@@ -16,6 +16,8 @@ import eventSourcedSessionInputMigration from "@sente-ai/core/database/migration
 import contextEpochAgentMigration from "@sente-ai/core/database/migration/20260605042240_add_context_epoch_agent"
 import simplifyIntegrationCredentialsMigration from "@sente-ai/core/database/migration/20260611192811_lush_chimera"
 import simplifySessionInputMigration from "@sente-ai/core/database/migration/20260622202450_simplify_session_input"
+import sessionOrchestrationMigration from "@sente-ai/core/database/migration/20261015000000_session_orchestration"
+import orchestrationSnapshotSyncMigration from "@sente-ai/core/database/migration/20261216191157_orchestration_snapshot_sync"
 import { AppNodeBuilder } from "@sente-ai/core/effect/app-node-builder"
 import { LayerNode } from "@sente-ai/core/effect/layer-node"
 import { EventV2 } from "@sente-ai/core/event"
@@ -155,6 +157,13 @@ describe("DatabaseMigration", () => {
           yield* db.get(sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_context_epoch'`),
         ).toEqual({ name: "session_context_epoch" })
         expect(
+          yield* db.all(sql`
+            SELECT name FROM sqlite_master
+            WHERE type = 'table' AND name IN ('session_orchestration', 'session_orchestration_evaluation')
+            ORDER BY name
+          `),
+        ).toEqual([{ name: "session_orchestration" }, { name: "session_orchestration_evaluation" }])
+        expect(
           yield* db.get(
             sql`SELECT name FROM pragma_table_info('session_context_epoch') WHERE name IN ('agent', 'replacement_seq', 'revision')`,
           ),
@@ -174,6 +183,38 @@ describe("DatabaseMigration", () => {
           { name: "session_message_session_time_created_id_idx" },
           { name: "session_message_session_type_seq_idx" },
         ])
+      }),
+    )
+  })
+
+  test.each([false, true])("repairs a journaled orchestration migration (tables already exist: %s)", async (exists) => {
+    await run(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        yield* db.run(sql`CREATE TABLE session (id text PRIMARY KEY)`)
+        if (exists) {
+          yield* DatabaseMigration.applyOnly(db, [sessionOrchestrationMigration])
+          yield* db.run(sql`INSERT INTO session (id) VALUES ('session')`)
+          yield* db.run(sql`
+            INSERT INTO session_orchestration (id, session_id, objective, status, max_evaluations, time_created, time_updated)
+            VALUES ('run', 'session', 'Keep this objective', 'active', 1, 1, 1)
+          `)
+        } else {
+          yield* db.run(sql`CREATE TABLE migration (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)`)
+          yield* db.run(sql`INSERT INTO migration VALUES (${sessionOrchestrationMigration.id}, 1)`)
+        }
+        yield* DatabaseMigration.applyOnly(db, [sessionOrchestrationMigration, orchestrationSnapshotSyncMigration])
+
+        expect(
+          yield* db.all(sql`
+            SELECT name FROM sqlite_master
+            WHERE type = 'table' AND name IN ('session_orchestration', 'session_orchestration_evaluation')
+            ORDER BY name
+          `),
+        ).toEqual([{ name: "session_orchestration" }, { name: "session_orchestration_evaluation" }])
+        expect(yield* db.all(sql`SELECT objective FROM session_orchestration`)).toEqual(
+          exists ? [{ objective: "Keep this objective" }] : [],
+        )
       }),
     )
   })
