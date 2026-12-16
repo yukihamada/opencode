@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { SessionV1 } from "@sente-ai/core/v1/session"
 import { NamedError } from "@sente-ai/core/util/error"
+import { Effect, Schedule } from "effect"
 import { SessionModelFallback } from "../../src/session/model-fallback"
 import { SessionRetry } from "../../src/session/retry"
 
@@ -25,7 +26,9 @@ describe("SessionModelFallback", () => {
   })
 
   test("the same model is not retried in-stream once blocked; other 503s still are", () => {
-    expect(SessionRetry.retryable(api({ statusCode: 503, message: BLOCKED, isRetryable: true }), "teai")).toBeUndefined()
+    expect(
+      SessionRetry.retryable(api({ statusCode: 503, message: BLOCKED, isRetryable: true }), "teai"),
+    ).toBeUndefined()
     expect(SessionRetry.retryable(api({ statusCode: 503, message: "Service Unavailable" }), "teai")).toBeDefined()
   })
 
@@ -48,6 +51,52 @@ describe("SessionModelFallback", () => {
       expect(SessionModelFallback.blocked(new NamedError.Unknown({ message }).toObject())).toBe(false)
       expect(SessionRetry.retryable(new NamedError.Unknown({ message }).toObject(), "teai")).toBeDefined()
     }
+  })
+
+  // Text teai returned on 2026-12-16 for an explore subagent on `cheap`: the same step was blocked six
+  // times in a row over 2.6 min and the subagent then failed. On deepseek one resend got through.
+  const OUTPUT_BLOCKED =
+    "Generation did not complete: Provider output blocked: dangerous_output_pattern. Retry shortly."
+
+  test("an output block gets one resend on the same model, then hands over to another model", async () => {
+    // retry-after-ms: 0 keeps the schedule from sleeping; the block itself is in the message.
+    const error = new SessionV1.APIError({
+      message: OUTPUT_BLOCKED,
+      isRetryable: true,
+      responseHeaders: { "retry-after-ms": "0" },
+    }).toObject()
+    const attempts: number[] = []
+    const step = await Effect.runPromise(
+      Schedule.toStepWithMetadata(
+        SessionRetry.policy({
+          provider: "teai",
+          parse: () => error,
+          probe: async () => true,
+          set: (info) => Effect.sync(() => void attempts.push(info.attempt)),
+        }),
+      ),
+    )
+    const next = () =>
+      Effect.runPromise(
+        step(error).pipe(
+          Effect.as("retry"),
+          Effect.orElseSucceed(() => "done"),
+        ),
+      )
+    const outcomes = [await next(), await next()]
+    expect(attempts).toEqual([1])
+    expect(outcomes).toEqual(["retry", "done"])
+    expect(SessionModelFallback.switchable(error)).toBe(true)
+    expect(SessionModelFallback.blocked(error)).toBe(false)
+    expect(SessionModelFallback.note("cheap", "anthropic/claude-sonnet-5", "ja", true)).toContain("フィルタ")
+  })
+
+  test("a cut-off stream is not an output block and keeps the ordinary retries", () => {
+    const cut = new NamedError.Unknown({
+      message: "Generation did not complete: Provider output blocked: incomplete_stream. Retry shortly.",
+    }).toObject()
+    expect(SessionModelFallback.switchable(cut)).toBe(false)
+    expect(SessionRetry.retryable(cut, "teai")).toBeDefined()
   })
 
   test("family is the vendor prefix", () => {

@@ -32,6 +32,8 @@ export const RETRY_JITTER_FACTOR = 0.25
 export const RETRY_MAX_DELAY_NO_HEADERS = 30_000 // 30 seconds
 export const RETRY_MAX_DELAY = 2_147_483_647 // max 32-bit signed integer for setTimeout
 export const RETRY_MAX_RETRIES = 5
+/** Resends of the same request after teai blocked the model's output (see SessionModelFallback.outputBlocked). */
+export const RETRY_MAX_OUTPUT_BLOCKS = 1
 
 const RETRYABLE_MESSAGE_PATTERNS = [
   /429|500|502|503|504|524/i,
@@ -228,6 +230,7 @@ export function policy(opts: {
       // Per run of the request: tries that count against RETRY_MAX_RETRIES, and requests resent
       // after an outage. Waiting for the network does not use up tries.
       let tries = 0
+      let outputBlocks = 0
       let localResends = 0
       const resends = (now: number) => (opts.session ? SessionNetwork.resendCount(opts.session, now) : localResends)
       const resent = (now: number) => (opts.session ? SessionNetwork.resent(opts.session, now) : ++localResends)
@@ -242,6 +245,12 @@ export function policy(opts: {
       return (meta: Schedule.InputMetadata<unknown>) => {
         const error = opts.parse(meta.input)
         const retry = retryable(error, opts.provider)
+        // Past the resend budget, stop here so the caller hands the turn to another model family.
+        if (
+          SessionModelFallback.outputBlocked(error as SessionV1.Assistant["error"]) &&
+          ++outputBlocks > RETRY_MAX_OUTPUT_BLOCKS
+        )
+          return Cause.done(meta.attempt)
         const limit = opts.offlineWaitMs ?? SessionNetwork.maxWaitMs()
         const data = isRecord(error.data) ? error.data : {}
         const failed = isRecord(data.metadata) && typeof data.metadata.url === "string" ? data.metadata.url : undefined

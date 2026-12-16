@@ -19,12 +19,7 @@ const BLOCKED = /blocked at the account level/i
 
 /** Whether the error says the model's upstream account is blocked (balance or key), not a passing outage. */
 export function blocked(error: SessionV1.Assistant["error"] | undefined): boolean {
-  if (!error) return false
-  const data = (error as { data?: Record<string, unknown> }).data
-  if (!data) return false
-  return [data.message, data.responseBody].some(
-    (value) => typeof value === "string" && (BLOCKED.test(value) || noRoute(value)),
-  )
+  return texts(error).some((value) => BLOCKED.test(value) || noRoute(value))
 }
 
 /**
@@ -38,6 +33,31 @@ function noRoute(value: string) {
   if (!/no model substitution/i.test(value)) return false
   const codes = [...value.matchAll(/API error \((\d{3})\)/gi)].map((match) => Number(match[1]))
   return codes.length > 0 && codes.every((code) => [401, 402, 403, 404].includes(code))
+}
+
+/**
+ * teai answers "Provider output blocked: dangerous_output_pattern. Retry shortly." when its filter rejects
+ * what the model wrote. A resend sometimes passes (deepseek on 2026-12-16 got through after one or two), but
+ * the same request to the same model usually writes the same thing: an explore subagent on `cheap` was
+ * blocked six times in a row over 2.6 min and then failed. So the retry policy resends once
+ * (RETRY_MAX_OUTPUT_BLOCKS) and then the turn moves to another family like a blocked account.
+ * "incomplete_stream" is a cut-off stream, not a judgement on the output, and keeps the ordinary retries.
+ */
+const OUTPUT_BLOCKED = /provider output blocked: dangerous_output_pattern/i
+
+export function outputBlocked(error: SessionV1.Assistant["error"] | undefined): boolean {
+  return texts(error).some((value) => OUTPUT_BLOCKED.test(value))
+}
+
+/** Whether the turn should continue on a model from another family instead of failing or waiting. */
+export function switchable(error: SessionV1.Assistant["error"] | undefined): boolean {
+  return blocked(error) || outputBlocked(error)
+}
+
+function texts(error: SessionV1.Assistant["error"] | undefined) {
+  const data = (error as { data?: Record<string, unknown> } | undefined)?.data
+  if (!data) return []
+  return [data.message, data.responseBody].filter((value): value is string => typeof value === "string")
 }
 
 /** Model family = the vendor prefix of the model id ("anthropic/claude-sonnet-5" → "anthropic"). */
@@ -84,7 +104,11 @@ export function candidates(
   return out
 }
 
-export function note(from: string, to: string, lang: "ja" | "en"): string {
+export function note(from: string, to: string, lang: "ja" | "en", output = false): string {
+  if (output)
+    return lang === "ja"
+      ? `${from} の出力が提供元のフィルタで止められたため ${to} に切り替えて続けます`
+      : `${from}'s output was blocked by the provider's filter; continuing with ${to}`
   return lang === "ja"
     ? `${from} の提供元が停止中のため ${to} に切り替えて続けます`
     : `${from} is unavailable upstream; continuing with ${to}`
