@@ -252,12 +252,12 @@ def cases(bench, channel, dev_guard=False):
     def memory_concurrent():
         # Multiple real binary processes save different notes to the same workspace at
         # the same time. The cross-process flock must serialize the read-modify-
-        # write so both notes survive; a lost update would drop one of them.
+        # write so all notes survive; a lost update would drop one of them.
         # Each process gets its own session database (SENTE_DB) so this case tests
         # the memory store, not unrelated contention on the shared session DB; the
-        # memory store itself is keyed by workspace, so both still write one file.
+        # memory store itself is keyed by workspace, so they still write one file.
         home, project = bench.home(permission={"memory": "allow"})
-        notes = {f"save note {index}": f"note {index}: check build target {index}" for index in range(4)}
+        notes = {f"save note {index}": f"note {index}: check build target {index}" for index in range(8)}
         fake.reset(memory_by_prompt=notes)
         procs = []
         for index, prompt in enumerate(notes):
@@ -290,7 +290,7 @@ def cases(bench, channel, dev_guard=False):
             for note in notes.values():
                 if note not in texts:
                     problems.append(f"同時保存で「{note}」が失われた: {texts}")
-        bench.check("memory-concurrent", "4つの実プロセスが同じワークスペースへ同時に別の記憶を保存し、すべて残る", not problems, "\n".join(problems))
+        bench.check("memory-concurrent", f"{len(notes)}個の実プロセスが同じワークスペースへ同時に別の記憶を保存し、すべて残る", not problems, "\n".join(problems))
 
     def memory_subagent():
         # A root session recalls the note (its request carries <project_memory>),

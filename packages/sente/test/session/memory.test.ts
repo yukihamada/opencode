@@ -223,6 +223,29 @@ describe("session.memory", () => {
       if (process.platform !== "win32") {
         const stat = yield* Effect.promise(() => fs.stat(target))
         expect(stat.mode & 0o777).toBe(0o600)
+      } else {
+        const result = yield* Effect.promise(async () => {
+          const check = Bun.spawn(
+            [
+              "powershell.exe",
+              "-NoProfile",
+              "-NonInteractive",
+              "-Command",
+              "$ErrorActionPreference = 'Stop'; foreach ($item in @($env:SENTE_TEST_MEMORY_DIR, $env:SENTE_TEST_MEMORY_FILE)) { " +
+                "$acl = Get-Acl -LiteralPath $item; " +
+                "if ($acl.AreAccessRulesProtected -or -not ($acl.Access | Where-Object IsInherited)) { " +
+                "throw \"Expected inherited access rules: $item\" } }",
+            ],
+            {
+              env: { ...process.env, SENTE_TEST_MEMORY_DIR: path.dirname(target), SENTE_TEST_MEMORY_FILE: target },
+              stdout: "ignore",
+              stderr: "pipe",
+            },
+          )
+          const stderr = await new Response(check.stderr).text()
+          return { code: await check.exited, stderr }
+        })
+        expect(result.code, result.stderr).toBe(0)
       }
     }),
   )
