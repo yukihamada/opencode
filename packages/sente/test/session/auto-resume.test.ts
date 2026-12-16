@@ -1,9 +1,17 @@
 import { describe, expect, test } from "bun:test"
+import { Clock, Effect } from "effect"
 import { SessionV1 } from "@sente-ai/core/v1/session"
 import { SessionAutoResume } from "../../src/session/auto-resume"
 
-const api = (data: Partial<{ statusCode: number; message: string; responseBody: string; isRetryable: boolean }>) =>
-  new SessionV1.APIError({ message: "failed", isRetryable: false, ...data }).toObject()
+const api = (
+  data: Partial<{
+    statusCode: number
+    message: string
+    responseBody: string
+    responseHeaders: Record<string, string>
+    isRetryable: boolean
+  }>,
+) => new SessionV1.APIError({ message: "failed", isRetryable: false, ...data }).toObject()
 
 describe("SessionAutoResume", () => {
   test("waits longer each time, up to six times the base, and gives up after five", () => {
@@ -19,7 +27,36 @@ describe("SessionAutoResume", () => {
     expect(SessionAutoResume.baseMs({ SENTE_AUTO_RESUME_BASE_MS: "200" })).toBe(200)
     expect(SessionAutoResume.baseMs({ SENTE_AUTO_RESUME_BASE_MS: "abc" })).toBe(10_000)
     expect(SessionAutoResume.baseMs({ SENTE_AUTO_RESUME_BASE_MS: "-5" })).toBe(10_000)
-    expect(SessionAutoResume.resumeDelay(1, SessionAutoResume.baseMs({ SENTE_AUTO_RESUME_BASE_MS: "0" }))).toBeUndefined()
+    expect(
+      SessionAutoResume.resumeDelay(1, SessionAutoResume.baseMs({ SENTE_AUTO_RESUME_BASE_MS: "0" })),
+    ).toBeUndefined()
+  })
+
+  test("keeps provider cooldowns across turn restarts without bypassing local limits", () => {
+    const error = api({ statusCode: 429, responseHeaders: { "Retry-After": "120" } })
+    expect(SessionAutoResume.wait(error, 1, 10_000)).toBe(120_000)
+    expect(SessionAutoResume.wait(error, 1, 0)).toBeUndefined()
+    expect(SessionAutoResume.wait(error, 6, 10_000)).toBeUndefined()
+    expect(
+      SessionAutoResume.wait(api({ statusCode: 402, responseHeaders: { "retry-after": "1" } }), 1, 10),
+    ).toBeUndefined()
+    expect(SessionAutoResume.wait(undefined, 1, 10)).toBeUndefined()
+  })
+
+  test("short, malformed and fractional hints preserve backoff and timer bounds", () => {
+    const wait = (hint: string) =>
+      SessionAutoResume.wait(api({ statusCode: 503, responseHeaders: { "retry-after-ms": hint } }), 2, 10)
+    expect(wait("0")).toBe(20)
+    expect(wait("-99")).toBe(20)
+    expect(wait("21.5")).toBe(22)
+    expect(wait("9000000000")).toBe(2_147_483_647)
+    expect(SessionAutoResume.resumeDelay(5, 1e12)).toBe(2_147_483_647)
+  })
+
+  test("the resume timer finishes only after the cooldown", async () => {
+    const start = await Effect.runPromise(Clock.currentTimeNanos)
+    await Effect.runPromise(SessionAutoResume.sleep(10))
+    expect((await Effect.runPromise(Clock.currentTimeNanos)) - start).toBeGreaterThanOrEqual(10_000_000n)
   })
 
   test("resumes after failures that waiting can fix", () => {
