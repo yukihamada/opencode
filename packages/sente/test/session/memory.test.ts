@@ -146,11 +146,16 @@ describe("session.memory", () => {
       )
       const readB = yield* withMemory({ data }, two, (memory) => memory.read())
       expect(readB).toBeUndefined()
+      const readA = yield* withMemory({ data }, one, (memory) => memory.read())
+      expect(readA).toContain("note for workspace one")
 
-      const stat = yield* Effect.promise(() => fs.stat(pathA))
-      expect(stat.mode & 0o777).toBe(0o600)
-      const dirStat = yield* Effect.promise(() => fs.stat(path.dirname(pathA)))
-      expect(dirStat.mode & 0o777).toBe(0o700)
+      // Windows exposes file attributes here, not the underlying ACL or POSIX modes.
+      if (process.platform !== "win32") {
+        const stat = yield* Effect.promise(() => fs.stat(pathA))
+        expect(stat.mode & 0o777).toBe(0o600)
+        const dirStat = yield* Effect.promise(() => fs.stat(path.dirname(pathA)))
+        expect(dirStat.mode & 0o777).toBe(0o700)
+      }
     }),
   )
 
@@ -213,8 +218,12 @@ describe("session.memory", () => {
       )
       const dirEntries = yield* Effect.promise(() => fs.readdir(path.dirname(target)))
       expect(dirEntries.filter((name) => name.endsWith(".tmp"))).toHaveLength(0)
-      const stat = yield* Effect.promise(() => fs.stat(target))
-      expect(stat.mode & 0o777).toBe(0o600)
+      const entries = yield* withMemory({ data }, dir, (memory) => memory.list())
+      expect(entries.map((entry) => entry.text)).toEqual(["first note", "second note"])
+      if (process.platform !== "win32") {
+        const stat = yield* Effect.promise(() => fs.stat(target))
+        expect(stat.mode & 0o777).toBe(0o600)
+      }
     }),
   )
 
