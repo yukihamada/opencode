@@ -191,6 +191,142 @@ def cases(bench, channel, dev_guard=False):
             problems.append("案内が出たまま会話が完了していない")
         bench.check("db-notice-tui", "TUI でも同じ案内が画面に出て、そのまま会話できる", not problems, "\n".join(problems) + f"\n画面: {path}\n{screen}")
 
+    def memory_smoke():
+        # Compiled-binary cross-session memory: save in one run, recall it in the
+        # next under the same workspace, stop recalling when the flag is off, and
+        # keep one workspace's notes out of another's. Opt-in only, so every run
+        # here sets SENTE_EXPERIMENTAL_MEMORY explicitly and the save is allowed
+        # through config (permission: { memory: "allow" }).
+        note = "build with bun test"
+        problems = []
+        fake.reset(memory=note)
+        home, project = bench.home(permission={"memory": "allow"})
+        enabled = {"SENTE_EXPERIMENTAL_MEMORY": "1", "SENTE_COST_LIMIT_USD": "none"}
+        first = call(home, project, "run", "--pure", "-m", "fake/pricey", "remember the build command", extra=enabled)
+        store = os.path.join(home, ".local", "share", "sente", "memory")
+        files = [name for name in os.listdir(store) if name.endswith(".json")] if os.path.isdir(store) else []
+        if first.returncode != 0 or fake.main != 2:
+            problems.append(f"保存の run が完了していない exit={first.returncode} main={fake.main}(期待 2)")
+        if len(files) != 1:
+            problems.append(f"memory ファイルが1つでない: {files}")
+        else:
+            with open(os.path.join(store, files[0])) as handle:
+                saved = json.load(handle)
+            texts = [entry.get("text") for entry in saved.get("entries", [])]
+            if note not in texts:
+                problems.append(f"保存内容に「{note}」が無い: {texts}")
+
+        # Recall in a fresh session in the same workspace.
+        fake.reset()
+        second = call(home, project, "run", "--pure", "-m", "fake/pricey", "what is the build command", extra=enabled)
+        recalled = fake.last_messages()
+        if second.returncode != 0 or base.OK_TEXT not in second.stdout:
+            problems.append(f"想起の run が完了していない exit={second.returncode}")
+        if "<project_memory>" not in recalled or note not in recalled:
+            problems.append("2回目のリクエストに保存した記憶が含まれていない")
+
+        # Disabling the flag must stop recall (and not offer the tool).
+        fake.reset()
+        third = call(home, project, "run", "--pure", "-m", "fake/pricey", "what is the build command",
+                     extra={"SENTE_EXPERIMENTAL_MEMORY": "0", "SENTE_COST_LIMIT_USD": "none"})
+        disabled = fake.last_messages()
+        if third.returncode != 0:
+            problems.append(f"無効時の run が完了していない exit={third.returncode}")
+        if "<project_memory>" in disabled or note in disabled:
+            problems.append("SENTE_EXPERIMENTAL_MEMORY=0 でも記憶が渡っている")
+
+        # A different workspace under the same HOME must not see this note.
+        other = os.path.join(home, "other-workspace")
+        os.makedirs(other, exist_ok=True)
+        subprocess.run(["git", "init", "-q", other], check=False)
+        fake.reset()
+        fourth = call(home, other, "run", "--pure", "-m", "fake/pricey", "what do you remember", extra=enabled)
+        isolated = fake.last_messages()
+        if fourth.returncode != 0:
+            problems.append(f"別ワークスペースの run が完了していない exit={fourth.returncode}")
+        if note in isolated or "<project_memory>" in isolated:
+            problems.append("別ワークスペースに記憶が漏れている")
+
+        bench.check("memory-smoke", "コンパイル済みバイナリが記憶を保存・想起し、無効化とワークスペース分離が効く", not problems, "\n".join(problems))
+
+    def memory_concurrent():
+        # Multiple real binary processes save different notes to the same workspace at
+        # the same time. The cross-process flock must serialize the read-modify-
+        # write so all notes survive; a lost update would drop one of them.
+        # Each process gets its own session database (SENTE_DB) so this case tests
+        # the memory store, not unrelated contention on the shared session DB; the
+        # memory store itself is keyed by workspace, so they still write one file.
+        home, project = bench.home(permission={"memory": "allow"})
+        notes = {f"save note {index}": f"note {index}: check build target {index}" for index in range(8)}
+        fake.reset(memory_by_prompt=notes)
+        procs = []
+        for index, prompt in enumerate(notes):
+            env = bench.env(home, {"SENTE_EXPERIMENTAL_MEMORY": "1", "SENTE_COST_LIMIT_USD": "none",
+                                   "SENTE_DB": f"concurrent-{index}.db"})
+            procs.append(subprocess.Popen(
+                [bench.binary, "run", "--pure", "-m", "fake/pricey", prompt],
+                cwd=project, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                stdin=subprocess.DEVNULL,
+            ))
+        problems = []
+        try:
+            for prompt, proc in zip(notes, procs):
+                out, err = proc.communicate(timeout=180)
+                if proc.returncode != 0 or base.OK_TEXT not in out:
+                    problems.append(f"{prompt} の run が完了していない exit={proc.returncode}\n{out}{err}")
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+        store = os.path.join(home, ".local", "share", "sente", "memory")
+        files = [name for name in os.listdir(store) if name.endswith(".json")] if os.path.isdir(store) else []
+        if len(files) != 1:
+            problems.append(f"memory ファイルが1つでない: {files}")
+        else:
+            with open(os.path.join(store, files[0])) as handle:
+                saved = json.load(handle)
+            texts = [entry.get("text") for entry in saved.get("entries", [])]
+            for note in notes.values():
+                if note not in texts:
+                    problems.append(f"同時保存で「{note}」が失われた: {texts}")
+        bench.check("memory-concurrent", f"{len(notes)}個の実プロセスが同じワークスペースへ同時に別の記憶を保存し、すべて残る", not problems, "\n".join(problems))
+
+    def memory_subagent():
+        # A root session recalls the note (its request carries <project_memory>),
+        # then delegates via the native task tool. The subagent runs as a child
+        # session, so its own outbound request must not carry the recalled note:
+        # memory is a root-only capability, not re-injected into subagents.
+        note = "root-only note: deploy with the release script"
+        problems = []
+        fake.reset(memory=note)
+        home, project = bench.home(permission={"memory": "allow"})
+        enabled = {"SENTE_EXPERIMENTAL_MEMORY": "1", "SENTE_COST_LIMIT_USD": "none"}
+        saved = call(home, project, "run", "--pure", "-m", "fake/pricey", "remember the deploy step", extra=enabled)
+        if saved.returncode != 0 or fake.main != 2:
+            problems.append(f"保存の run が完了していない exit={saved.returncode} main={fake.main}(期待 2)")
+
+        root_prompt = "delegate the check to a subagent"
+        child_marker = "child-only probe: inspect the repository"
+        fake.reset(task={"description": "child probe", "prompt": child_marker, "subagent_type": "general"})
+        delegated = call(home, project, "run", "--pure", "-m", "fake/pricey", root_prompt, extra=enabled)
+        if delegated.returncode != 0 or base.OK_TEXT not in delegated.stdout:
+            problems.append(f"委任の run が完了していない exit={delegated.returncode}\n{delegated.stdout}{delegated.stderr}")
+
+        calls = fake.main_messages()
+        # Identify the child request by the delegated prompt it carries; the root
+        # follow-up call after the task result does not repeat the original prompt.
+        child_calls = [body for body in calls if child_marker in body]
+        root_calls = [body for body in calls if child_marker not in body]
+        if not root_calls or "<project_memory>" not in root_calls[0] or note not in root_calls[0]:
+            problems.append("ルートのリクエストに想起した記憶が含まれていない")
+        if not child_calls:
+            problems.append("サブエージェントへの送信リクエストが見つからない(委任が実行されていない)")
+        for body in child_calls:
+            if "<project_memory>" in body or note in body:
+                problems.append("サブエージェントの送信リクエストに記憶が注入されている")
+        bench.check("memory-subagent", "ルートは記憶を想起できるが、task サブエージェントの送信リクエストには記憶を注入しない", not problems, "\n".join(problems))
+
     def db_migrate():
         # An existing database with a conversation and one migration this build still has to
         # apply. A release build must apply it and carry on: if it stopped here, the shipped
@@ -276,6 +412,9 @@ def cases(bench, channel, dev_guard=False):
         "db-notice-json": db_notice_json,
         "db-notice-off": db_notice_off,
         "db-notice-tui": db_notice_tui,
+        "memory-smoke": memory_smoke,
+        "memory-concurrent": memory_concurrent,
+        "memory-subagent": memory_subagent,
     }
 
 
@@ -293,7 +432,7 @@ def main():
     cost = base.cases(bench)
     missing = [name for name in COST_CASES if name not in cost]
     table = {**cases(bench, args.channel, args.expect_dev_guard), **cost}
-    default = [name for name in table if name.startswith("db-")] + COST_CASES
+    default = [name for name in table if name.startswith("db-")] + COST_CASES + ["memory-smoke", "memory-concurrent", "memory-subagent"]
     if args.list:
         print("\n".join(f"{name}{'' if name in default else ' (--all)'}" for name in table))
         bench.close(False)

@@ -99,6 +99,16 @@ describe("RuntimeFlags", () => {
     }),
   )
 
+  it.effect("enables project memory via dedicated flag only, never the umbrella", () =>
+    Effect.gen(function* () {
+      const explicit = yield* readFlags.pipe(Effect.provide(fromConfig({ SENTE_EXPERIMENTAL_MEMORY: "true" })))
+      const umbrella = yield* readFlags.pipe(Effect.provide(fromConfig({ SENTE_EXPERIMENTAL: "true" })))
+
+      expect(explicit.experimentalMemory).toBe(true)
+      expect(umbrella.experimentalMemory).toBe(false)
+    }),
+  )
+
   it.effect("layer accepts partial test overrides and fills defaults from Config definitions", () =>
     Effect.gen(function* () {
       const flags = yield* readFlags.pipe(

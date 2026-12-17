@@ -49,6 +49,11 @@ export class Service extends ConfigService.Service<Service>()("@sente/RuntimeFla
   experimentalEventSystem: enabledByExperimental("SENTE_EXPERIMENTAL_EVENT_SYSTEM"),
   experimentalWorkspaces: enabledByExperimental("SENTE_EXPERIMENTAL_WORKSPACES"),
   experimentalIconDiscovery: enabledByExperimental("SENTE_EXPERIMENTAL_ICON_DISCOVERY"),
+  // Opt-in cross-session project memory. Off by default and deliberately NOT
+  // inherited from the blanket SENTE_EXPERIMENTAL switch: memory persists data
+  // across sessions, so it requires its own explicit SENTE_EXPERIMENTAL_MEMORY=1.
+  // When false, no memory file is read or written and the tool is not offered.
+  experimentalMemory: bool("SENTE_EXPERIMENTAL_MEMORY"),
   outputTokenMax: positiveInteger("SENTE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"),
   bashDefaultTimeoutMs: positiveInteger("SENTE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS"),
   // A shell command still running at its timeout moves to the background instead of being killed.

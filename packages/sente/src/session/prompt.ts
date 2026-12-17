@@ -16,6 +16,7 @@ import { type Tool as AITool, tool, jsonSchema } from "ai"
 import type { JSONSchema7 } from "@ai-sdk/provider"
 import { SessionCompaction } from "./compaction"
 import { SystemPrompt } from "./system"
+import { Memory } from "./memory"
 import { Instruction } from "./instruction"
 import { Plugin } from "../plugin"
 import { MAX_STEPS_PROMPT } from "@sente-ai/core/session/runner/max-steps"
@@ -150,6 +151,7 @@ const layer = Layer.effect(
     const revert = yield* SessionRevert.Service
     const summary = yield* SessionSummary.Service
     const sys = yield* SystemPrompt.Service
+    const memory = yield* Memory.Service
     const llm = yield* LLM.Service
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
@@ -1346,7 +1348,7 @@ const layer = Layer.effect(
               sessionID,
               model,
               resumes: (error) =>
-                resumeWait(error) !== undefined || (SessionModelFallback.blocked(error) && !fallbackExhausted),
+                resumeWait(error) !== undefined || (SessionModelFallback.switchable(error) && !fallbackExhausted),
             })
             .pipe(Effect.onInterrupt(() => finalizeInterruptedAssistant))
 
@@ -1386,6 +1388,25 @@ const layer = Layer.effect(
 
             yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
 
+            // Recall is limited to a supported path: a primary (root) session
+            // running a non-plan agent. The active data policy masks recalled
+            // text or drops it entirely when the policy would block it.
+            const recall =
+              !session.parentID && agent.name !== "plan"
+                ? yield* memory.read().pipe(
+                    Effect.flatMap((text) =>
+                      Effect.gen(function* () {
+                        if (!text) return undefined
+                        const cfg = yield* config.get()
+                        if ((cfg.dataPolicy?.mode ?? "off") === "off") return text
+                        const result = DataPolicy.apply(text, cfg.dataPolicy)
+                        return result.blocked ? undefined : result.text
+                      }),
+                    ),
+                    Effect.catch(() => Effect.succeed(undefined)),
+                  )
+                : undefined
+
             const [skills, env, instructions, mcpInstructions, modelMsgs] = yield* Effect.all([
               sys.skills(agent),
               sys.environment(model),
@@ -1414,6 +1435,7 @@ const layer = Layer.effect(
                 parentSessionID: session.parentID,
                 system,
                 messages: [
+                  ...(recall ? [{ role: "user" as const, content: recall }] : []),
                   ...modelMsgs,
                   ...(isLastStep ? [{ role: "assistant" as const, content: MAX_STEPS_PROMPT }] : []),
                   // Appended after the history and never stored, so the cached prefix stays intact.
@@ -1513,9 +1535,10 @@ const layer = Layer.effect(
               }
             }
 
-            if (result === "stop" && SessionModelFallback.blocked(handle.message.error)) {
-              // The upstream account behind this model is blocked (balance or key). Retrying the same
-              // model cannot help, so continue on another configured model from a different family.
+            if (result === "stop" && SessionModelFallback.switchable(handle.message.error)) {
+              // The upstream account behind this model is blocked (balance or key), or teai kept blocking
+              // its output. Retrying the same model cannot help, so continue on another configured model
+              // from a different family.
               blockedFamilies.add(SessionModelFallback.family(model.api.id))
               const cfg = yield* config.get()
               let next: { providerID: ProviderV2.ID; modelID: ModelV2.ID; label: string } | undefined
@@ -1534,15 +1557,17 @@ const layer = Layer.effect(
               }
               if (next) {
                 fallback = { providerID: next.providerID, modelID: next.modelID }
+                const output = SessionModelFallback.outputBlocked(handle.message.error)
                 yield* Effect.logWarning("model fallback after upstream account block", {
                   "session.id": sessionID,
                   from: model.api.id,
                   to: next.label,
+                  reason: output ? "output_blocked" : "upstream_blocked",
                 })
                 yield* status.set(sessionID, {
                   type: "retry",
                   attempt: 1,
-                  message: SessionModelFallback.note(model.api.id, next.label, ProviderQuota.language()),
+                  message: SessionModelFallback.note(model.api.id, next.label, ProviderQuota.language(), output),
                   next: Date.now(),
                 })
                 return "continue" as const
@@ -1907,6 +1932,7 @@ export const node = LayerNode.make({
     SessionRevert.node,
     SessionSummary.node,
     SystemPrompt.node,
+    Memory.node,
     LLM.node,
     EventV2Bridge.node,
     RuntimeFlags.node,

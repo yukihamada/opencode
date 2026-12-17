@@ -45,6 +45,8 @@
 
 ### インストール
 
+Sente CLIの試験機能：[プロジェクトメモリ](docs/sente-project-memory.md)
+
 ```bash
 # YOLO
 curl -fsSL https://opencode.ai/install | bash
