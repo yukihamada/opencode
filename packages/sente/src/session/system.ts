@@ -39,6 +39,16 @@ export const WORK_TRACKING = [
   `- Keep the todo list current, but never spend a response on todowrite alone: send each status change together with the next real tool call, and mark the last item completed together with the final check, so the response after it can be your answer.`,
 ].join("\n")
 
+// Lives beside WORK_TRACKING so every model gets it: the 20261209 rule sat only in default.txt, and the
+// configured default (teai/openai/gpt-6.2-sol) uses gpt-astra.txt. On 20261218 that model wrote a
+// happy-path test for /wait, saw it fail with "Model unavailable: test/test-model", replaced it with
+// an error-path test, and the final report never mentioned the failure (sente.jsonl lines 60-85).
+export const REPORTING = [
+  `Reporting rules:`,
+  `- Report only checks you actually ran in this session. If you say you will run a check (a test, a typecheck, confirming that a new test fails without your change), run it before you report its result. If you skip it, say it was not run. "It would fail on the old code" is a prediction, not a verified result.`,
+  `- If a test or check you wrote fails and you drop, rewrite, or weaken it instead of making it pass, say so in your final answer with the failure you saw and why you changed course.`,
+].join("\n")
+
 export function provider(model: Provider.Model) {
   if (model.api.id.includes("muse")) {
     const name = model.api.id.includes("muse-glimmer") ? "Muse Glimmer" : "Muse Spark"
@@ -114,6 +124,7 @@ const layer = Layer.effect(
             `</env>`,
           ].join("\n"),
           WORK_TRACKING,
+          REPORTING,
           references.length === 0
             ? undefined
             : [
