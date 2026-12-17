@@ -637,7 +637,7 @@ describe("session HttpApi", () => {
   )
 
   it.instance(
-    "returns v2 public unavailable errors for unfinished session mutations",
+    "returns a v2 public unavailable error for session compaction",
     () =>
       Effect.gen(function* () {
         const test = yield* TestInstance
@@ -651,12 +651,30 @@ describe("session HttpApi", () => {
           message: "Session compact is not available yet",
           service: "session.compact",
         })
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  it.instance(
+    "returns a v2 public unavailable error when wait cannot resolve the selected model",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const headers = { "x-sente-directory": test.directory, "content-type": "application/json" }
+        const { data: session } = yield* requestJson<{ data: { id: string } }>("/api/session", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            location: { directory: test.directory },
+            model: { providerID: "missing-test-provider", id: "missing-test-model" },
+          }),
+        })
 
         const wait = yield* request(`/api/session/${session.id}/wait`, { method: "POST", headers })
         expect(wait.status).toBe(503)
         expect(yield* responseJson(wait)).toEqual({
           _tag: "ServiceUnavailableError",
-          message: "Session wait is not available yet",
+          message: "Session wait failed to resolve the model: Model unavailable: missing-test-provider/missing-test-model",
           service: "session.wait",
         })
       }),
