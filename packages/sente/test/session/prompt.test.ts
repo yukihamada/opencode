@@ -680,6 +680,62 @@ it.instance("loop surfaces content-filter finishes as session errors", () =>
   }),
 )
 
+it.instance("loop moves to another model family when the provider does not offer the model", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => {
+      const base = providerCfg(url)
+      const model = base.provider.test.models["test-model"]
+      return {
+        ...base,
+        model: "test/alpha/main",
+        small_model: "test/beta/backup",
+        provider: {
+          test: {
+            ...base.provider.test,
+            models: {
+              "alpha/main": { ...model, id: "alpha/main" },
+              "beta/backup": { ...model, id: "beta/backup" },
+            },
+          },
+        },
+      }
+    })
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    // The stream error teai sent on 2026-12-18, as a chunk inside a 200 response.
+    yield* llm.push(
+      raw({
+        chunks: [
+          {
+            error: {
+              message:
+                "Generation did not complete: API error (404): Upstream rejected the request: model not available at this provider. Retry shortly.",
+              type: "upstream_error",
+              code: "generation_failed",
+            },
+          },
+        ],
+      }),
+    )
+    yield* llm.text("done by backup")
+
+    const result = yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("alpha/main") },
+      parts: [{ type: "text", text: "hello" }],
+    })
+
+    expect((yield* llm.inputs).map((input) => input.model)).toEqual(["alpha/main", "beta/backup"])
+    expect(result.info.role === "assistant" && result.info.modelID).toBe(ModelV2.ID.make("beta/backup"))
+    expect(result.info.role === "assistant" && result.info.error).toBeUndefined()
+    expect(result.parts).toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: "text", text: "done by backup" })]),
+    )
+  }),
+)
+
 it.instance("loop surfaces length finishes as output-length errors once continuations are exhausted", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(providerCfg)

@@ -27,10 +27,13 @@ export function blocked(error: SessionV1.Assistant["error"] | undefined): boolea
  * <provider> attempt 2: API error (404): … model not available …. Retry shortly." once it has tried every
  * route for X. When each attempt was refused for billing, key or "model not offered", waiting does not
  * help either: on 2026-12-15 each prompt to openai/gpt-6.2-sol waited about 64 s for 6 sure failures.
+ * With a single route the prefix is missing: "API error (404): Upstream rejected the request: model not
+ * available at this provider." On 2026-12-18 a session on anthropic/claude-sonnet-5.5 got that 6 times in
+ * 66 s and ended without doing any work. A 404 without that wording is not specific enough to switch.
  * Any other status in the list (429, 5xx, …) may pass, so the in-stream retry stays.
  */
 function noRoute(value: string) {
-  if (!/no model substitution/i.test(value)) return false
+  if (!/no model substitution|model not available at this provider/i.test(value)) return false
   const codes = [...value.matchAll(/API error \((\d{3})\)/gi)].map((match) => Number(match[1]))
   return codes.length > 0 && codes.every((code) => [401, 402, 403, 404].includes(code))
 }
