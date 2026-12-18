@@ -124,6 +124,8 @@ describe("session.system", () => {
         expect(env).toContain("Report only checks you actually ran in this session.")
         expect(env).toContain("If you skip it, say it was not run.")
         expect(env).toContain("drop, rewrite, or weaken it instead of making it pass, say so in your final answer")
+        expect(env).toContain("Before reporting that a tool operation was blocked or could not be completed")
+        expect(env).toContain("If a later attempt completed the same operation, report the successful outcome")
         // One copy only: the provider prompt must not repeat the block.
         expect(SystemPrompt.provider({ api: { id } } as Provider.Model)[0]).not.toContain(
           "Report only checks you actually ran",
