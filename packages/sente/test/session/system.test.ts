@@ -113,15 +113,26 @@ describe("session.system", () => {
     }
   })
 
-  test("the default prompt forbids reporting checks that were not run", () => {
-    // 20261209 daily run: the model wrote "let me confirm by checking the old behavior", never ran it,
-    // then reported the fail-first check as done. Router IDs like teai's "auto" use this prompt.
-    for (const id of ["auto", "deepseek/deepseek-v4.1-flash"]) {
-      const prompt = SystemPrompt.provider({ api: { id } } as Provider.Model)[0]
-      expect(prompt).toContain("Report only checks you actually ran in this session.")
-      expect(prompt).toContain("If you skip it, say it was not run.")
-    }
-  })
+  it.instance("every model gets the reporting rules through the environment block", () =>
+    // 20261209: a model reported a fail-first check it never ran (the rule then lived in default.txt).
+    // 20261218: the default teai/openai/gpt-6.2-sol uses gpt-astra.txt, so it never saw that rule, and it
+    // quietly replaced a failing happy-path test without saying so.
+    Effect.gen(function* () {
+      const prompt = yield* SystemPrompt.Service
+      for (const id of ["openai/gpt-6.2-sol", "auto", "anthropic/claude-fable-5.1"]) {
+        const env = (yield* prompt.environment({ providerID: "teai", api: { id } } as Provider.Model)).join("\n")
+        expect(env).toContain("Report only checks you actually ran in this session.")
+        expect(env).toContain("If you skip it, say it was not run.")
+        expect(env).toContain("drop, rewrite, or weaken it instead of making it pass, say so in your final answer")
+        expect(env).toContain("Before reporting that a tool operation was blocked or could not be completed")
+        expect(env).toContain("If a later attempt completed the same operation, report the successful outcome")
+        // One copy only: the provider prompt must not repeat the block.
+        expect(SystemPrompt.provider({ api: { id } } as Provider.Model)[0]).not.toContain(
+          "Report only checks you actually ran",
+        )
+      }
+    }),
+  )
 
   test("work tracking rules keep todowrite from taking a response of its own", () => {
     // 20261212 daily run: 3 of 30 steps were todowrite-only — the first step registered the list

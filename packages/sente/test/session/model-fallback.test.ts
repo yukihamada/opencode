@@ -53,6 +53,25 @@ describe("SessionModelFallback", () => {
     }
   })
 
+  // Text teai returned on 2026-12-18 for anthropic/claude-sonnet-5.5. The session taking over an unfinished
+  // run sent the same request 6 times in 66 s, got this every time, and ended without doing any work.
+  const NOT_OFFERED =
+    "Generation did not complete: API error (404): Upstream rejected the request: model not available at this provider. Retry shortly."
+
+  test("a single route that does not offer the model counts as blocked", () => {
+    // Shape seen in that run: the stream error arrives as JSON inside an UnknownError.
+    const wrapped = JSON.stringify({ message: NOT_OFFERED, type: "upstream_error", code: "generation_failed" })
+    for (const message of [NOT_OFFERED, wrapped]) {
+      const error = new NamedError.Unknown({ message }).toObject()
+      expect(SessionModelFallback.blocked(error)).toBe(true)
+      expect(SessionModelFallback.switchable(error)).toBe(true)
+      expect(SessionRetry.retryable(error, "teai")).toBeUndefined()
+    }
+    const passing = new NamedError.Unknown({ message: NOT_OFFERED.replace("(404)", "(503)") }).toObject()
+    expect(SessionModelFallback.blocked(passing)).toBe(false)
+    expect(SessionRetry.retryable(passing, "teai")).toBeDefined()
+  })
+
   // Text teai returned on 2026-12-16 for an explore subagent on `cheap`: the same step was blocked six
   // times in a row over 2.6 min and the subagent then failed. On deepseek one resend got through.
   const OUTPUT_BLOCKED =
