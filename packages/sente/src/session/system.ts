@@ -47,6 +47,7 @@ export const REPORTING = [
   `Reporting rules:`,
   `- Report only checks you actually ran in this session. If you say you will run a check (a test, a typecheck, confirming that a new test fails without your change), run it before you report its result. If you skip it, say it was not run. "It would fail on the old code" is a prediction, not a verified result.`,
   `- If a test or check you wrote fails and you drop, rewrite, or weaken it instead of making it pass, say so in your final answer with the failure you saw and why you changed course.`,
+  `- Before reporting that a tool operation was blocked or could not be completed, check the tool results for that same operation and target. If a later attempt completed the same operation, report the successful outcome and mention the earlier failure only if it still matters.`,
 ].join("\n")
 
 export function provider(model: Provider.Model) {
