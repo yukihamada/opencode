@@ -82,4 +82,46 @@ describe("Ripgrep", () => {
       (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
     ),
   )
+
+  // Saved tool output and minified pages hold very long lines. One of them used to fail the whole search.
+  it.live("keeps every match when one line is very long, and shows the matching part of it", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) =>
+        Effect.gen(function* () {
+          yield* Effect.promise(() =>
+            fs.writeFile(
+              path.join(tmp.path, "page.html"),
+              `needle first\n${"あ".repeat(50_000)}needle😀${"x".repeat(50_000)}\nneedle last\n`,
+            ),
+          )
+
+          const matches = yield* (yield* Ripgrep.Service).grep({ cwd: tmp.path, pattern: "needle", limit: 10 })
+
+          expect(matches.map((item) => item.line)).toEqual([1, 2, 3])
+          expect(matches[1]?.text).toContain("あneedle😀x")
+          expect(matches[1]?.text.startsWith("...")).toBe(true)
+          expect(matches[1]?.text.endsWith("...")).toBe(true)
+          expect(matches[1]?.text.length).toBeLessThanOrEqual(2_006)
+        }),
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    ),
+  )
+
+  it.live("bounds the matched text when the pattern covers a very long line", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) =>
+        Effect.gen(function* () {
+          yield* Effect.promise(() => fs.writeFile(path.join(tmp.path, "min.js"), "x".repeat(100_000)))
+
+          const matches = yield* (yield* Ripgrep.Service).grep({ cwd: tmp.path, pattern: "x+", limit: 10 })
+
+          expect(matches[0]?.text).toBe("x".repeat(2_000) + "...")
+          expect(matches[0]?.submatches[0]?.text.length).toBeLessThanOrEqual(2_003)
+          expect(matches[0]?.submatches[0]?.end).toBe(100_000)
+        }),
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    ),
+  )
 })
