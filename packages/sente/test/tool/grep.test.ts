@@ -4,7 +4,7 @@ import fs from "fs/promises"
 import os from "os"
 import path from "path"
 import { LayerNode } from "@sente-ai/core/effect/layer-node"
-import { Effect, Layer } from "effect"
+import { Cause, Effect, Exit, Layer } from "effect"
 import { GrepTool } from "../../src/tool/grep"
 import { provideInstance, testInstanceStoreLayer, TestInstance, tmpdirScoped } from "../fixture/fixture"
 import { SessionID, MessageID } from "../../src/session/schema"
@@ -167,6 +167,43 @@ describe("tool.grep", () => {
       expect(result.metadata.matches).toBe(1)
       expect(result.output).toContain(file)
       expect(result.output).toContain("Line 2: line2")
+    }),
+  )
+
+  // On 2026-12-18〜19, 12 of 23 greps on one file came back with matches from its neighbours.
+  it.instance("searches only the given file when path is a file", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const file = path.join(test.directory, "target.txt")
+      yield* Effect.promise(() =>
+        Promise.all([
+          Bun.write(file, "needle in target"),
+          Bun.write(path.join(test.directory, "neighbour.txt"), "needle in neighbour"),
+          Bun.write(path.join(test.directory, "nested", "deep.txt"), "needle in nested"),
+        ]),
+      )
+      const info = yield* GrepTool
+      const grep = yield* info.init()
+      // A file named outright is searched even when the model also passes a filter that does not fit it.
+      for (const include of [undefined, "*.md"]) {
+        const result = yield* grep.execute({ pattern: "needle", path: file, include }, ctx)
+        expect(result.metadata.matches).toBe(1)
+        expect(result.output).toContain("needle in target")
+        expect(result.output).not.toContain("neighbour")
+        expect(result.output).not.toContain("nested")
+      }
+    }),
+  )
+
+  it.instance("a path that does not exist is an error, not a search of its parent", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      yield* Effect.promise(() => Bun.write(path.join(test.directory, "neighbour.txt"), "needle"))
+      const info = yield* GrepTool
+      const grep = yield* info.init()
+      const missing = path.join(test.directory, "missing.txt")
+      const exit = yield* grep.execute({ pattern: "needle", path: missing }, ctx).pipe(Effect.exit)
+      expect(Exit.isFailure(exit) && Cause.pretty(exit.cause)).toContain(`No such file or directory: ${missing}`)
     }),
   )
 
