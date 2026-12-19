@@ -31,7 +31,7 @@ export function formatMatches(
 export const Parameters = Schema.Struct({
   pattern: Schema.String.annotate({ description: "The regex pattern to search for in file contents" }),
   path: Schema.optional(Schema.String).annotate({
-    description: "The directory to search in. Defaults to the current working directory.",
+    description: "The directory or single file to search in. Defaults to the current working directory.",
   }),
   include: Schema.optional(Schema.String).annotate({
     description: 'File pattern to include in the search (e.g. "*.js", "*.{ts,tsx}")',
@@ -80,20 +80,21 @@ export const GrepTool = Tool.define(
 
           const search = FSUtil.resolve(requested)
           const info = yield* fs.stat(search).pipe(Effect.catch(() => Effect.succeed(undefined)))
-          const cwd = info?.type === "Directory" ? search : path.dirname(search)
+          // Falling back to the parent directory would return matches from places nobody asked about.
+          if (!info) throw new Error(`No such file or directory: ${requested}`)
+          const file = info.type === "Directory" ? undefined : search
           const result = yield* ripgrep.grep({
-            cwd,
+            cwd: file ? path.dirname(file) : search,
+            // Without this a path to one file searched every file next to it.
+            file: file && path.basename(file),
             pattern: params.pattern,
-            include: params.include,
+            include: file ? undefined : params.include,
             limit: 100,
           })
           if (result.length === 0) return empty
 
           const rows = result.map((item) => ({
-            path: path.resolve(
-              requestedInfo?.type === "Directory" ? requested : path.dirname(requested),
-              item.entry.path,
-            ),
+            path: file ? requested : path.resolve(requested, item.entry.path),
             line: item.line,
             text: item.text,
           }))
