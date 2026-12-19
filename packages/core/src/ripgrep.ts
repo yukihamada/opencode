@@ -16,8 +16,9 @@ import { RipgrepBinary } from "./ripgrep/binary"
  */
 
 const ERROR_BYTES = 8 * 1024
-const MAX_RECORD_BYTES = 64 * 1024
 const MAX_SUBMATCHES = 100
+const MAX_TEXT_LENGTH = 2_000
+const CONTEXT_BEFORE_MATCH = 200
 
 const RawMatch = Schema.Struct({
   type: Schema.Literal("match"),
@@ -85,6 +86,28 @@ export interface Interface {
 export class Service extends Context.Service<Service, Interface>()("@sente/v2/Ripgrep") {}
 
 const failure = (message: string, cause?: unknown) => new Error({ message, cause })
+
+/** Cut `text` to MAX_TEXT_LENGTH from `start`, marking removed ends and never splitting a surrogate pair. */
+const clip = (text: string, start = 0) => {
+  if (text.length <= MAX_TEXT_LENGTH) return text
+  const cut = text.slice(start, start + MAX_TEXT_LENGTH)
+  return [
+    start > 0 ? "..." + cut.replace(/^[\uDC00-\uDFFF]/, "") : cut,
+    start + MAX_TEXT_LENGTH < text.length ? "..." : "",
+  ]
+    .join("")
+    .replace(/[\uD800-\uDBFF](?=\.\.\.$)/, "")
+}
+
+/** A long line is shown around its first match; the start of the line alone may not contain it. */
+const preview = (text: string, submatch: { start: number; end: number } | undefined) => {
+  if (text.length <= MAX_TEXT_LENGTH || !submatch) return clip(text)
+  // ripgrep reports byte offsets.
+  const bytes = Buffer.from(text, "utf8")
+  const start = bytes.subarray(0, submatch.start).toString("utf8").length
+  const end = start + bytes.subarray(submatch.start, submatch.end).toString("utf8").length
+  return clip(text, end <= MAX_TEXT_LENGTH ? 0 : Math.max(0, start - CONTEXT_BEFORE_MATCH))
+}
 
 const isInvalidPattern = (stderr: string) =>
   stderr.includes("regex parse error") || stderr.includes("error parsing regex")
@@ -230,13 +253,10 @@ const layer = Layer.effect(
             input.file ?? ".",
           ],
           parse: (line) =>
-            (Buffer.byteLength(line, "utf8") > MAX_RECORD_BYTES
-              ? Effect.fail(failure(`Ripgrep JSON record exceeded ${MAX_RECORD_BYTES} bytes`))
-              : Effect.try({
-                  try: () => JSON.parse(line) as unknown,
-                  catch: (cause) => failure("Invalid ripgrep JSON output", cause),
-                })
-            ).pipe(
+            Effect.try({
+              try: () => JSON.parse(line) as unknown,
+              catch: (cause) => failure("Invalid ripgrep JSON output", cause),
+            }).pipe(
               Effect.flatMap((json) => {
                 if (!json || typeof json !== "object" || !("type" in json) || json.type !== "match")
                   return Effect.succeed(undefined)
@@ -244,7 +264,11 @@ const layer = Layer.effect(
                   Effect.map((match) => ({
                     ...match.data,
                     path: { text: match.data.path.text.replace(/^\.[\\/]/, "") },
-                    submatches: match.data.submatches.slice(0, MAX_SUBMATCHES),
+                    // Shortened here, not after collecting, so long lines are not all held in memory.
+                    lines: { text: preview(match.data.lines.text, match.data.submatches[0]) },
+                    submatches: match.data.submatches
+                      .slice(0, MAX_SUBMATCHES)
+                      .map((submatch) => ({ ...submatch, match: { text: clip(submatch.match.text) } })),
                   })),
                   Effect.mapError((cause) => failure("Invalid ripgrep match output", cause)),
                 )
@@ -264,10 +288,7 @@ const layer = Layer.effect(
                 }),
                 line: match.line_number,
                 offset: match.absolute_offset,
-                text:
-                  match.lines.text.length > 2_000
-                    ? match.lines.text.slice(0, 2_000).replace(/[\uD800-\uDBFF]$/, "") + "..."
-                    : match.lines.text,
+                text: match.lines.text,
                 submatches: match.submatches.map((submatch) => ({
                   text: submatch.match.text,
                   start: submatch.start,

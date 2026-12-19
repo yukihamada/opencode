@@ -56,17 +56,28 @@ export namespace RipgrepBinary {
         const dir = yield* fs.makeTempDirectoryScoped({ directory: Global.Path.bin, prefix: "ripgrep-" })
 
         if (config.extension === "zip") {
-          const shell = (yield* Effect.sync(() => which("powershell.exe") ?? which("pwsh.exe"))) ?? "powershell.exe"
-          const result = yield* run(shell, [
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            `$global:ProgressPreference = 'SilentlyContinue'; Expand-Archive -LiteralPath '${archive.replaceAll("'", "''")}' -DestinationPath '${dir.replaceAll("'", "''")}' -Force`,
-          ])
-          if (result.code !== 0)
-            throw new Error(
-              result.stderr.trim() || result.stdout.trim() || `ripgrep extraction failed with code ${result.code}`,
-            )
+          // Windows ships bsdtar, which reads zip. Expand-Archive took over 5 s on CI, all of it in the first search.
+          // Named by full path because Git for Windows puts a GNU tar on PATH that cannot read zip.
+          const tar = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe")
+          const unpacked =
+            (yield* fs.isFile(tar).pipe(Effect.orElseSucceed(() => false))) &&
+            (yield* run(tar, ["-xf", archive, "-C", dir]).pipe(
+              Effect.map((result) => result.code === 0),
+              Effect.orElseSucceed(() => false),
+            ))
+          if (!unpacked) {
+            const shell = (yield* Effect.sync(() => which("powershell.exe") ?? which("pwsh.exe"))) ?? "powershell.exe"
+            const result = yield* run(shell, [
+              "-NoProfile",
+              "-NonInteractive",
+              "-Command",
+              `$global:ProgressPreference = 'SilentlyContinue'; Expand-Archive -LiteralPath '${archive.replaceAll("'", "''")}' -DestinationPath '${dir.replaceAll("'", "''")}' -Force`,
+            ])
+            if (result.code !== 0)
+              throw new Error(
+                result.stderr.trim() || result.stdout.trim() || `ripgrep extraction failed with code ${result.code}`,
+              )
+          }
         }
 
         if (config.extension === "tar.gz") {
