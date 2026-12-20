@@ -191,13 +191,16 @@ it.live("audit: allowing a command does not allow a separate redirect", () =>
   }),
 )
 
+// Windows runs these through PowerShell, which neither shares this syntax nor uses the bash redirect check.
+const bashOnly = process.platform === "win32" ? it.live.skip : it.live
+
 for (const command of [
   "cd . && printf dummy 2>/dev/null",
   "cd . && printf dummy 2>&1 | printf done",
   "cd . && printf dummy > redirect-marker.txt",
   "for item in a b; do printf $item; done 2>/dev/null",
 ]) {
-  it.live(`audit: a redirect keeps the allow rule of the command it belongs to: ${command}`, () =>
+  bashOnly(`audit: a redirect keeps the allow rule of the command it belongs to: ${command}`, () =>
     Effect.gen(function* () {
       const dir = yield* tmpdirScoped({
         config: { permission: { bash: { "*": "deny", "printf *": "allow" } } },
@@ -214,7 +217,7 @@ for (const command of [
   "cd . 2>/dev/null > redirect-marker.txt",
   "cd . > /dev/null/../../redirect-marker.txt",
 ]) {
-  it.live(`audit: an allowed command does not cover a wrapping redirect: ${command}`, () =>
+  bashOnly(`audit: an allowed command does not cover a wrapping redirect: ${command}`, () =>
     Effect.gen(function* () {
       const dir = yield* tmpdirScoped({
         config: { permission: { bash: { "*": "deny", "printf *": "allow" } } },
