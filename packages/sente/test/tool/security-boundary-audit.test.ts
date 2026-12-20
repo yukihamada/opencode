@@ -178,3 +178,15 @@ it.live("audit: checking complete input preserves denial of an extracted subcomm
     expect(yield* Effect.promise(() => Bun.file(`${dir}/denied-marker.txt`).exists())).toBe(false)
   }),
 )
+
+it.live("audit: allowing a command does not allow a separate redirect", () =>
+  Effect.gen(function* () {
+    const dir = yield* tmpdirScoped({
+      config: { permission: { bash: { "*": "deny", "printf *": "allow" } } },
+    })
+    const exit = yield* probe("printf dummy; > redirect-marker.txt").pipe(provideInstance(dir), Effect.exit)
+    if (!Exit.isFailure(exit)) throw new Error("expected permission denial")
+    expect(Cause.squash(exit.cause)).toBeInstanceOf(PermissionV1.DeniedError)
+    expect(yield* Effect.promise(() => Bun.file(`${dir}/redirect-marker.txt`).exists())).toBe(false)
+  }),
+)

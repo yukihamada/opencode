@@ -509,6 +509,16 @@ export const ShellTool = Tool.define(
         if (tokens.length && (!cmd || !CWD.has(cmd))) {
           scan.patterns.add(source(node))
           scan.always.add(BashArity.prefix(tokens).join(" ") + " *")
+          continue
+        }
+        if (!ps && node.childForFieldName("redirect")) scan.patterns.add(source(node))
+      }
+
+      if (!ps) {
+        // Bash redirects can stand alone or wrap a command exempt from bash permission.
+        // Check each statement without creating a persistent allow pattern from raw shell input.
+        for (const node of root.descendantsOfType("redirected_statement")) {
+          if (node) scan.patterns.add(node.text.trim())
         }
       }
 
