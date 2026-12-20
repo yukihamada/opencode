@@ -26,6 +26,7 @@ import { FSUtil } from "@sente-ai/core/fs-util"
 import { isRecord } from "@/util/record"
 import { optional } from "@sente-ai/core/schema"
 import { ProviderTransform } from "./transform"
+import { TeaiImage } from "./teai-image"
 import { ProviderV2 } from "@sente-ai/core/provider"
 import { ModelV2 } from "@sente-ai/core/model"
 import { ModelStatus } from "./model-status"
@@ -1523,8 +1524,11 @@ const layer = Layer.effect(
         // After plugins: their config() hook may change enabled_providers. With a list, only those
         // catalog entries can survive the filter below, so read just them (small per-list cache)
         // instead of parsing and keeping the whole catalog.
+        // A configured teai also needs the OpenRouter entry, to look up which models take images;
+        // `usable` below still keeps OpenRouter itself out of the provider list.
+        const teai = Object.keys(cfg.provider ?? {}).some((id) => id.startsWith("teai"))
         const modelsDev = cfg.enabled_providers
-          ? yield* modelsDevSvc.subset(cfg.enabled_providers)
+          ? yield* modelsDevSvc.subset([...cfg.enabled_providers, ...(teai ? ["openrouter"] : [])])
           : yield* modelsDevSvc.get()
 
         // now read config providers - includes any modifications from plugin config() hook
@@ -1635,7 +1639,10 @@ const layer = Layer.effect(
                 input: {
                   text: model.modalities?.input?.includes("text") ?? existingModel?.capabilities.input.text ?? true,
                   audio: model.modalities?.input?.includes("audio") ?? existingModel?.capabilities.input.audio ?? false,
-                  image: model.modalities?.input?.includes("image") ?? existingModel?.capabilities.input.image ?? false,
+                  image:
+                    model.modalities?.input?.includes("image") ??
+                    existingModel?.capabilities.input.image ??
+                    (providerID.startsWith("teai") && TeaiImage.acceptsImage(apiID, modelsDev["openrouter"])),
                   video: model.modalities?.input?.includes("video") ?? existingModel?.capabilities.input.video ?? false,
                   pdf: model.modalities?.input?.includes("pdf") ?? existingModel?.capabilities.input.pdf ?? false,
                 },
