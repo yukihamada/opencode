@@ -672,6 +672,54 @@ it.instance(
   },
 )
 
+// The installer writes teai models without `modalities`; they must not all count as text only.
+for (const enabled_providers of [undefined, ["teai"]]) {
+  it.instance(
+    `teai models without modalities take images where that works (enabled_providers: ${enabled_providers})`,
+    Effect.gen(function* () {
+      const providers = yield* list
+      const images = (id: string) =>
+        Object.entries(providers[ProviderV2.ID.make(id)].models)
+          .filter(([, model]) => model.capabilities.input.image)
+          .map(([modelID]) => modelID)
+          .sort()
+      expect(images("teai")).toEqual(["auto", "openai/gpt-5.5", "teai/auto"])
+      if (enabled_providers) expect(Object.keys(providers)).toEqual(["teai"])
+      if (!enabled_providers) expect(images("other-gateway")).toEqual([])
+    }),
+    {
+      config: {
+        ...(enabled_providers ? { enabled_providers } : {}),
+        provider: {
+          teai: {
+            npm: "@ai-sdk/openai-compatible",
+            options: { apiKey: "test", baseURL: "https://api.teai.io/v1" },
+            models: {
+              auto: {},
+              "teai/auto": {},
+              "openai/gpt-5.5": {},
+              // Answers 404 once the conversation holds an image.
+              fast: {},
+              // Text only according to the catalog.
+              "z-ai/glm-5.2": {},
+              // Takes images, but teai swaps in gpt-4o-mini.
+              "meta-llama/llama-4-maverick": {},
+              "unknown/model": {},
+              // An explicit setting wins over the lookup.
+              "openai/gpt-5.4": { modalities: { input: ["text"], output: ["text"] } },
+            },
+          },
+          "other-gateway": {
+            npm: "@ai-sdk/openai-compatible",
+            options: { apiKey: "test", baseURL: "https://example.com/v1" },
+            models: { auto: {}, "openai/gpt-5.5": {} },
+          },
+        },
+      },
+    },
+  )
+}
+
 it.instance(
   "model with custom cost values",
   Effect.gen(function* () {
