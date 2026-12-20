@@ -136,6 +136,21 @@ function source(node: Node) {
   return (node.parent?.type === "redirected_statement" ? node.parent.text : node.text).trim()
 }
 
+// `2>&1` and `2>/dev/null` touch no file, so they need no check beyond the command they belong to.
+const HARMLESS_REDIRECT = /^\d*(?:(?:&>>?|>>?|>\||>&)\s*\/dev\/null|[<>]&\s*(?:\d+-?|-))$/
+
+function writes(node: Node) {
+  return node.childrenForFieldName("redirect").some((item) => item && !HARMLESS_REDIRECT.test(item.text.trim()))
+}
+
+// The grammar wraps all of `cd x && git log > out` in one redirected_statement, but the shell applies
+// the redirect to the last command only. Report `git log > out` so a `git *` rule still matches it.
+function redirected(node: Node) {
+  let last = node.childForFieldName("body")
+  while (last?.type === "list" || last?.type === "pipeline") last = last.lastNamedChild
+  return node.text.slice(last ? last.startIndex - node.startIndex : 0).trim()
+}
+
 function commands(node: Node) {
   return node.descendantsOfType("command").filter((child): child is Node => Boolean(child))
 }
@@ -511,14 +526,14 @@ export const ShellTool = Tool.define(
           scan.always.add(BashArity.prefix(tokens).join(" ") + " *")
           continue
         }
-        if (!ps && node.childForFieldName("redirect")) scan.patterns.add(source(node))
+        if (!ps && writes(node)) scan.patterns.add(source(node))
       }
 
       if (!ps) {
         // Bash redirects can stand alone or wrap a command exempt from bash permission.
         // Check each statement without creating a persistent allow pattern from raw shell input.
         for (const node of root.descendantsOfType("redirected_statement")) {
-          if (node) scan.patterns.add(node.text.trim())
+          if (node && writes(node)) scan.patterns.add(redirected(node))
         }
       }
 

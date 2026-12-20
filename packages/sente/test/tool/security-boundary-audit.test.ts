@@ -190,3 +190,39 @@ it.live("audit: allowing a command does not allow a separate redirect", () =>
     expect(yield* Effect.promise(() => Bun.file(`${dir}/redirect-marker.txt`).exists())).toBe(false)
   }),
 )
+
+for (const command of [
+  "cd . && printf dummy 2>/dev/null",
+  "cd . && printf dummy 2>&1 | printf done",
+  "cd . && printf dummy > redirect-marker.txt",
+  "for item in a b; do printf $item; done 2>/dev/null",
+]) {
+  it.live(`audit: a redirect keeps the allow rule of the command it belongs to: ${command}`, () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped({
+        config: { permission: { bash: { "*": "deny", "printf *": "allow" } } },
+      })
+      const out = yield* probe(command).pipe(provideInstance(dir))
+      expect(out.result.metadata.exit).toBe(0)
+    }),
+  )
+}
+
+for (const command of [
+  "printf dummy && cd . > redirect-marker.txt",
+  "(printf dummy) > redirect-marker.txt",
+  "cd . 2>/dev/null > redirect-marker.txt",
+  "cd . > /dev/null/../../redirect-marker.txt",
+]) {
+  it.live(`audit: an allowed command does not cover a wrapping redirect: ${command}`, () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped({
+        config: { permission: { bash: { "*": "deny", "printf *": "allow" } } },
+      })
+      const exit = yield* probe(command).pipe(provideInstance(dir), Effect.exit)
+      if (!Exit.isFailure(exit)) throw new Error("expected permission denial")
+      expect(Cause.squash(exit.cause)).toBeInstanceOf(PermissionV1.DeniedError)
+      expect(yield* Effect.promise(() => Bun.file(`${dir}/redirect-marker.txt`).exists())).toBe(false)
+    }),
+  )
+}
