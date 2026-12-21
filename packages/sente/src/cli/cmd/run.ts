@@ -26,6 +26,7 @@ import { createSenteClient, type SenteClient, type ToolPart } from "@sente-ai/sd
 import { FormatError, FormatUnknownError } from "../error"
 import { INTERACTIVE_INPUT_ERROR, readRunStdin, resolveInteractiveStdin } from "./run/runtime.stdin"
 import { ExitCode, diagnostic, exitCodeForError } from "../exit-code"
+import { flushAndExit } from "../stdout-drain"
 import { Unattended } from "@/permission/unattended"
 import { ShellSandbox } from "@/tool/shell/sandbox"
 import { ShellID } from "@/tool/shell/id"
@@ -364,7 +365,7 @@ export const RunCommand = effectCmd({
       // exists. Under `--format json` they still go to stderr — stdout must stay
       // a pure event stream — but as a structured record so a caller can read
       // the reason without scraping ANSI off the terminal.
-      function die(message: string, code: ExitCode = ExitCode.User): never {
+      async function die(message: string, code: ExitCode = ExitCode.User): Promise<never> {
         if (args.format === "json") {
           process.stderr.write(
             JSON.stringify({ type: "error", level: "fatal", timestamp: Date.now(), exitCode: code, message }) + EOL,
@@ -372,11 +373,11 @@ export const RunCommand = effectCmd({
         } else {
           UI.error(message)
         }
-        return process.exit(code)
+        return flushAndExit(code)
       }
-      const dieInteractive = (error: unknown): never => {
+      const dieInteractive = async (error: unknown): Promise<never> => {
         if (error instanceof Error && error.message === INTERACTIVE_INPUT_ERROR) {
-          die(error.message)
+          await die(error.message)
         }
 
         throw error
@@ -389,13 +390,13 @@ export const RunCommand = effectCmd({
       // `--goal <condition>` is `--command goal [--budget N] [--max-rounds N] <condition>`. The
       // limits travel in the command arguments, so they reach an --attach server too.
       if (args.goal !== undefined) {
-        if (args.command) die("--goal cannot be used with --command")
-        if (!args.goal.trim()) die("--goal needs a condition")
+        if (args.command) await die("--goal cannot be used with --command")
+        if (!args.goal.trim()) await die("--goal needs a condition")
         const rounds = args["goal-max-rounds"]
         if (rounds !== undefined && (!Number.isInteger(rounds) || rounds < 1))
-          die("--goal-max-rounds must be a positive integer")
+          await die("--goal-max-rounds must be a positive integer")
         const budget = args["goal-budget"]
-        if (budget !== undefined && !(Number.isFinite(budget) && budget > 0)) die("--goal-budget must be a positive amount")
+        if (budget !== undefined && !(Number.isFinite(budget) && budget > 0)) await die("--goal-budget must be a positive amount")
         args.command = "goal"
         // `--loop`: --goal always means the built-in loop, even next to a user's own goal command.
         message = [
@@ -405,50 +406,50 @@ export const RunCommand = effectCmd({
           [args.goal, message].filter((item) => item.trim()).join("\n\n"),
         ].join(" ")
       } else if (args["goal-max-rounds"] !== undefined || args["goal-budget"] !== undefined) {
-        die("--goal-max-rounds and --goal-budget need --goal")
+        await die("--goal-max-rounds and --goal-budget need --goal")
       }
 
       if (interactive && args.command) {
-        die("--mini cannot be used with --command")
+        await die("--mini cannot be used with --command")
       }
 
       if (interactive && args._?.[0] !== "mini") {
-        die("--mini must be used without the run subcommand")
+        await die("--mini must be used without the run subcommand")
       }
 
       if (args.demo && !interactive) {
-        die("--demo requires --mini")
+        await die("--demo requires --mini")
       }
 
       if (interactive && args.format === "json") {
-        die("--mini cannot be used with --format json")
+        await die("--mini cannot be used with --format json")
       }
 
       if (args["replay-limit"] !== undefined && !interactive) {
-        die("--replay-limit requires --mini")
+        await die("--replay-limit requires --mini")
       }
 
       if (
         args["replay-limit"] !== undefined &&
         (!Number.isInteger(args["replay-limit"]) || args["replay-limit"] <= 0)
       ) {
-        die("--replay-limit must be a positive integer")
+        await die("--replay-limit must be a positive integer")
       }
 
       if (interactive && !process.stdout.isTTY) {
-        die("--mini requires a TTY stdout")
+        await die("--mini requires a TTY stdout")
       }
 
       if (unattended && auto) {
-        die("--unattended cannot be combined with --auto/--yolo: pick the allowlist or the blanket approval")
+        await die("--unattended cannot be combined with --auto/--yolo: pick the allowlist or the blanket approval")
       }
 
       if (unattended && interactive) {
-        die("--unattended is for non-interactive runs")
+        await die("--unattended is for non-interactive runs")
       }
 
       if (unattended && args.attach) {
-        die("--unattended cannot enforce its policy on a remote server (--attach)")
+        await die("--unattended cannot enforce its policy on a remote server (--attach)")
       }
 
       // Confined execution needs the tool to run in this process, and is only for runs nobody can answer.
@@ -464,14 +465,14 @@ export const RunCommand = effectCmd({
         try {
           resolveInteractiveStdin().cleanup?.()
         } catch (error) {
-          dieInteractive(error)
+          await dieInteractive(error)
         }
       }
 
       const replay = args.replay === false ? false : args.replay || args["replay-limit"] !== undefined
 
       const root = Filesystem.resolve(process.env.PWD ?? process.cwd())
-      const directory = (() => {
+      const directory = await (async () => {
         if (!args.dir) return args.attach ? undefined : root
         if (args.attach) return args.dir
 
@@ -479,7 +480,7 @@ export const RunCommand = effectCmd({
           process.chdir(path.isAbsolute(args.dir) ? args.dir : path.join(root, args.dir))
           return process.cwd()
         } catch {
-          die("Failed to change directory to " + args.dir)
+          await die("Failed to change directory to " + args.dir)
         }
       })()
       const attachHeaders = args.attach
@@ -500,13 +501,13 @@ export const RunCommand = effectCmd({
         for (const filePath of list) {
           const resolvedPath = path.resolve(args.attach ? root : (directory ?? root), filePath)
           if (!(await Filesystem.exists(resolvedPath))) {
-            die(`File not found: ${filePath}`)
+            await die(`File not found: ${filePath}`)
           }
 
           const stat = Filesystem.stat(resolvedPath)
           const isDirectory = stat?.isDirectory() ?? false
           if (args.attach && isDirectory) {
-            die(`Cannot attach local directory without a shared filesystem: ${filePath}`)
+            await die(`Cannot attach local directory without a shared filesystem: ${filePath}`)
           }
 
           const content = await (async () => {
@@ -515,7 +516,7 @@ export const RunCommand = effectCmd({
             try {
               const opened = await handle.stat()
               if (!opened.isFile() || Number(opened.size) > ATTACH_FILE_MAX_BYTES) {
-                die(`Cannot attach local file larger than 10 MiB or a special file: ${filePath}`)
+                await die(`Cannot attach local file larger than 10 MiB or a special file: ${filePath}`)
               }
               if (opened.size === 0) return Buffer.alloc(0)
               const buffer = Buffer.alloc(Number(opened.size))
@@ -554,11 +555,11 @@ export const RunCommand = effectCmd({
       const initialInput = resolveRunInput(rawMessage, piped)
 
       if (message.trim().length === 0 && !args.command && !interactive) {
-        die("You must provide a message or a command")
+        await die("You must provide a message or a command")
       }
 
       if (args.fork && !args.continue && !args.session) {
-        die("--fork requires --continue or --session")
+        await die("--fork requires --continue or --session")
       }
 
       const rules: PermissionV1.Ruleset = interactive
@@ -597,9 +598,7 @@ export const RunCommand = effectCmd({
             })
             .catch(() => undefined)
 
-          if (!current?.data) {
-            die("Session not found")
-          }
+          if (!current?.data) return await die("Session not found")
 
           if (args.fork) {
             const forked = await sdk.session.fork({
@@ -726,7 +725,7 @@ export const RunCommand = effectCmd({
           return next
         }
 
-        die("Failed to resolve remote directory")
+        return await die("Failed to resolve remote directory")
       }
 
       // Diagnostics (warnings, share URLs, permission notices) go to stderr in
@@ -810,9 +809,7 @@ export const RunCommand = effectCmd({
 
       async function execute(sdk: SenteClient) {
         const sess = await session(sdk)
-        if (!sess?.id) {
-          die("Session not found")
-        }
+        if (!sess?.id) return await die("Session not found")
         sessionID = sess.id
 
         function emit(type: string, data: Record<string, unknown>) {
@@ -1045,9 +1042,9 @@ export const RunCommand = effectCmd({
                   message: turn,
                   lease: !leaseDisabled(),
                   warn: (text) => diag("warn", text),
-                }).catch((error: unknown) => {
+                }).catch(async (error: unknown) => {
                   if (!(error instanceof LeaseError)) throw error
-                  return die(
+                  return await die(
                     `${error.message}. Retry, or run with SENTE_SHELL_TIMEOUT_BACKGROUND=0 to go on without it (also set it on the server so timed-out commands are stopped rather than left unawaited).`,
                     ExitCode.Network,
                   )
@@ -1182,7 +1179,7 @@ export const RunCommand = effectCmd({
             demo: args.demo,
           })
         } catch (error) {
-          dieInteractive(error)
+          await dieInteractive(error)
         }
         return
       }
@@ -1219,7 +1216,7 @@ export const RunCommand = effectCmd({
             demo: args.demo,
           })
         } catch (error) {
-          dieInteractive(error)
+          await dieInteractive(error)
         }
       }
 
@@ -1241,7 +1238,7 @@ export const RunCommand = effectCmd({
         try {
           policy = Unattended.resolve({ file: unattendedPolicy, agent: args.agent, agentPermissions })
         } catch (error) {
-          return die(error instanceof Error ? error.message : String(error))
+          return await die(error instanceof Error ? error.message : String(error))
         }
         const log = Unattended.defaultLogPath()
         Unattended.activate(policy, {

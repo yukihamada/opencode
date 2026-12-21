@@ -14,6 +14,7 @@ import type { EventSource } from "@sente-ai/tui/context/sdk"
 import { writeHeapSnapshot } from "v8"
 import { win32InstallCtrlCGuard } from "@sente-ai/tui/terminal-win32"
 import { ExitCode } from "@/cli/exit-code"
+import { flushAndExit } from "@/cli/stdout-drain"
 import { randomBytes } from "node:crypto"
 
 declare global {
@@ -321,7 +322,7 @@ export const TuiThreadCommand = cmd({
         unguard?.()
       } catch {}
     }
-    process.exit()
+    await flushAndExit()
   },
 })
 // scratch

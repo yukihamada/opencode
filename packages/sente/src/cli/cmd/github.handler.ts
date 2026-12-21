@@ -17,6 +17,7 @@ import type {
   PullRequestEvent,
 } from "@octokit/webhooks-types"
 import { UI } from "../ui"
+import { flushAndExit } from "../stdout-drain"
 import { ModelsDev } from "@sente-ai/core/models-dev"
 import { InstanceRef } from "@/effect/instance-ref"
 import { SessionShare } from "@/share/session"
@@ -391,7 +392,7 @@ export const githubRun = Effect.fn("Cli.github.run")(function* (args: { event?: 
     const context = isMock ? (JSON.parse(args.event!) as Context) : github.context
     if (!SUPPORTED_EVENTS.includes(context.eventName as (typeof SUPPORTED_EVENTS)[number])) {
       core.setFailed(`Unsupported event type: ${context.eventName}`)
-      process.exit(1)
+      await flushAndExit(1)
     }
 
     // Determine event category for routing
@@ -658,7 +659,7 @@ export const githubRun = Effect.fn("Cli.github.run")(function* (args: { event?: 
         await revokeAppToken()
       }
     }
-    process.exit(exitCode)
+    await flushAndExit(exitCode)
 
     function normalizeModel() {
       const value = process.env["MODEL"]
