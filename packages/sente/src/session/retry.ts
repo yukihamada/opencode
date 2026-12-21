@@ -1,3 +1,4 @@
+import { retryAfter } from "./retry-after"
 import type { NamedError } from "@sente-ai/core/util/error"
 import { SessionV1 } from "@sente-ai/core/v1/session"
 import { Cause, Clock, Duration, Effect, Schedule } from "effect"
@@ -30,7 +31,7 @@ export const RETRY_INITIAL_DELAY = 2000
 export const RETRY_BACKOFF_FACTOR = 2
 export const RETRY_JITTER_FACTOR = 0.25
 export const RETRY_MAX_DELAY_NO_HEADERS = 30_000 // 30 seconds
-export const RETRY_MAX_DELAY = 2_147_483_647 // max 32-bit signed integer for setTimeout
+export { RETRY_MAX_DELAY } from "./retry-after"
 export const RETRY_MAX_RETRIES = 5
 /** Resends of the same request after teai blocked the model's output (see SessionModelFallback.outputBlocked). */
 export const RETRY_MAX_OUTPUT_BLOCKS = 1
@@ -51,47 +52,8 @@ const RETRYABLE_MESSAGE_PATTERNS = [
   /concurrent generation limit/i,
 ]
 
-function cap(ms: number) {
-  return Math.min(ms, RETRY_MAX_DELAY)
-}
-
 export function delay(attempt: number, error?: SessionV1.APIError, random = Math.random()) {
-  if (error) {
-    const headers = error.data.responseHeaders
-    if (headers) {
-      const retryAfterMs = headers["retry-after-ms"]
-      if (retryAfterMs) {
-        const parsedMs = retryHint(retryAfterMs)
-        if (parsedMs !== undefined) {
-          return cap(Math.ceil(parsedMs))
-        }
-      }
-
-      const retryAfter = headers["retry-after"]
-      if (retryAfter) {
-        const parsedSeconds = retryHint(retryAfter)
-        if (parsedSeconds !== undefined) {
-          // convert seconds to milliseconds
-          return cap(Math.ceil(parsedSeconds * 1000))
-        }
-        // HTTP dates start with a weekday; Date.parse also accepts invalid hints such as "-9999".
-        if (/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)/i.test(retryAfter.trim())) {
-          const parsed = Date.parse(retryAfter) - Date.now()
-          if (Number.isFinite(parsed) && parsed > 0) {
-            return cap(Math.ceil(parsed))
-          }
-        }
-      }
-    }
-  }
-
-  return cap(Math.min(exponential(attempt, random), RETRY_MAX_DELAY_NO_HEADERS))
-}
-
-function retryHint(value: string) {
-  if (!/^\d+(?:\.\d+)?$/.test(value.trim())) return undefined
-  const parsed = Number(value)
-  return Number.isFinite(parsed) ? parsed : undefined
+  return retryAfter(error?.data.responseHeaders) ?? Math.min(exponential(attempt, random), RETRY_MAX_DELAY_NO_HEADERS)
 }
 
 function exponential(attempt: number, random: number) {
