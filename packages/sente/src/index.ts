@@ -7,6 +7,7 @@ import { EOL } from "os"
 import { errorMessage } from "./util/error"
 import { Heap } from "./cli/heap"
 import { CliCommands } from "./cli/commands"
+import { flushAndExit } from "./cli/stdout-drain"
 
 const args = hideBin(process.argv)
 // 対話画面だけで起動する時は、他のコマンド(run/serve 等)のモジュールを画面側で読み込まない。
@@ -39,7 +40,7 @@ async function guardDatabase(json: boolean) {
       `could not check pending migrations for ${Database.path()}: ${errorMessage(error)}${EOL}` +
         `Start anyway with ${DatabaseGuard.ALLOW}=1, or use another database with SENTE_DB=<other>.db`,
     )
-    return process.exit(ExitCode.User)
+    return flushAndExit(ExitCode.User)
   })
   if (!blocked) return
   const message = DatabaseGuard.message(blocked, DatabaseSibling.japanese())
@@ -59,7 +60,7 @@ async function guardDatabase(json: boolean) {
       }) + EOL,
     )
   else UI.error(message)
-  process.exit(ExitCode.User)
+  await flushAndExit(ExitCode.User)
 }
 
 const cli = yargs(args)
@@ -116,7 +117,7 @@ const cli = yargs(args)
       cli.showHelp(show)
     }
     if (err) throw err
-    process.exit(1)
+    return flushAndExit(1)
   })
   .strict()
 
@@ -143,5 +144,5 @@ try {
   // Most notably, some docker-container-based MCP servers don't handle such signals unless
   // run using `docker run --init`.
   // Explicitly exit to avoid any hanging subprocesses.
-  process.exit()
+  await flushAndExit()
 }

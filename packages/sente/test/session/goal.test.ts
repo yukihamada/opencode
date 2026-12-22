@@ -2,6 +2,16 @@ import { describe, expect, test } from "bun:test"
 import type { SessionV1 } from "@sente-ai/core/v1/session"
 import { SessionGoal } from "../../src/session/goal"
 
+// Probe independently so a regression in pidStarted cannot skip its own tests.
+const hasPs = (() => {
+  if (process.platform === "win32") return false
+  try {
+    return Bun.spawnSync(["ps", "-o", "etime=", "-p", String(process.pid)], { stderr: "ignore" }).exitCode === 0
+  } catch {
+    return false
+  }
+})()
+
 const goal = (patch: Partial<SessionGoal.State> = {}): SessionGoal.State => ({
   ...SessionGoal.create({ objective: "make the tests pass" }, 1, {}),
   ...patch,
@@ -162,7 +172,8 @@ describe("session goal", () => {
     expect(SessionGoal.orphaned(goal({ owner }), probe(undefined))).toBe(false)
     // New goals record this process's start time, and this process is never its own orphan.
     const mine = SessionGoal.create({ objective: "x" })
-    if (process.platform !== "win32") expect(mine.owner?.started).toBeNumber()
+    if (hasPs) expect(mine.owner?.started).toBeNumber()
+    else expect(mine.owner?.started).toBeUndefined()
     expect(SessionGoal.orphaned(mine)).toBe(false)
   })
 
@@ -184,8 +195,7 @@ describe("session goal", () => {
     expect(SessionGoal.orphaned(goal({ owner: unread }), { alive: () => true, started: () => 5 })).toBe(false)
   })
 
-  test("this process's own recorded start time matches ps", () => {
-    if (process.platform === "win32") return
+  test.skipIf(!hasPs)("this process's own recorded start time matches ps", () => {
     const mine = SessionGoal.ownerNow()
     expect(Math.abs(mine.started! - SessionGoal.pidStarted(process.pid)!)).toBeLessThan(2_000)
   })
@@ -197,8 +207,7 @@ describe("session goal", () => {
     expect(SessionGoal.parseElapsed("garbage")).toBeUndefined()
   })
 
-  test("the start time of a real live process is read with ps", () => {
-    if (process.platform === "win32") return
+  test.skipIf(!hasPs)("the start time of a real live process is read with ps", () => {
     // A child process started now is alive and its start time is read close to now.
     const child = Bun.spawn(["sleep", "5"])
     const owner = { pid: child.pid, boot: "x", started: Date.now() }

@@ -290,7 +290,14 @@ const STARTED_CACHE_MS = 30_000
 export function pidStarted(pid: number): number | undefined {
   const cached = startedCache.get(pid)
   if (cached && Date.now() - cached.at < STARTED_CACHE_MS) return cached.value
-  const value = readStarted(pid)
+  // Bun throws before returning an exit code when ps is missing or denied.
+  let value: number | undefined
+  try {
+    value = readStarted(pid)
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && ["EPERM", "EACCES", "ENOENT"].includes(String(error.code))))
+      throw error
+  }
   startedCache.set(pid, { value, at: Date.now() })
   return value
 }

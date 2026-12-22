@@ -1,6 +1,8 @@
 export * as SessionAutoResume from "./auto-resume"
 
+import { Clock, Effect } from "effect"
 import { SessionV1 } from "@sente-ai/core/v1/session"
+import { RETRY_MAX_DELAY, retryAfter } from "./retry-after"
 import { ProviderQuota } from "@/provider/quota"
 
 /**
@@ -28,8 +30,26 @@ export function baseMs(env: Record<string, string | undefined> = process.env): n
 export function resumeDelay(count: number, base = baseMs()): number | undefined {
   if (base <= 0) return undefined
   if (!Number.isInteger(count) || count < 1 || count > MAX_AUTO_RESUMES) return undefined
-  return Math.min(base * 2 ** (count - 1), base * 6)
+  return Math.min(base * 2 ** (count - 1), base * 6, RETRY_MAX_DELAY)
 }
+
+/** A fresh turn must not cut short the provider's final Retry-After. */
+export function wait(error: SessionV1.Assistant["error"], count: number, base = baseMs()) {
+  const delay = resumeDelay(count, base)
+  if (delay === undefined || !error || !SessionV1.APIError.isInstance(error) || !recoverable(error)) return undefined
+  return Math.max(delay, retryAfter(error.data.responseHeaders) ?? 0)
+}
+
+/** Timer resolution varies across runtimes. Recheck the deadline before resending. */
+export const sleep = (ms: number) =>
+  Effect.gen(function* () {
+    const deadline = (yield* Clock.currentTimeNanos) + BigInt(Math.ceil(ms)) * 1_000_000n
+    let remaining = Math.ceil(ms)
+    while (remaining > 0) {
+      yield* Effect.sleep(remaining)
+      remaining = Math.ceil(Number(deadline - (yield* Clock.currentTimeNanos)) / 1_000_000)
+    }
+  })
 
 export function resumeNote(count: number, lang: "ja" | "en" = ProviderQuota.language()): string {
   return lang === "ja"
@@ -57,6 +77,8 @@ export function recoverable(error: SessionV1.Assistant["error"]): boolean {
   const text = `${error.data.message} ${error.data.responseBody ?? ""}`
   if (/FreeUsageLimitError|GoUsageLimitError/.test(text)) return false
   return (
-    error.data.isRetryable === true || (status !== undefined && TRANSIENT_STATUS.includes(status)) || TRANSIENT_TEXT.test(text)
+    error.data.isRetryable === true ||
+    (status !== undefined && TRANSIENT_STATUS.includes(status)) ||
+    TRANSIENT_TEXT.test(text)
   )
 }

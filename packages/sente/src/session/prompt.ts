@@ -293,7 +293,11 @@ const layer = Layer.effect(
       if (!cleaned) return
       const t = cleaned.length > 100 ? cleaned.substring(0, 97) + "..." : cleaned
       if (t === input.session.title) return
-      if (current && later.length && SessionTitle.echoesLatest({ candidate: t, first, latest: later[later.length - 1] }))
+      if (
+        current &&
+        later.length &&
+        SessionTitle.echoesLatest({ candidate: t, first, latest: later[later.length - 1] })
+      )
         return
       if (current && !SessionTitle.retainsCurrent({ candidate: t, current })) return
       yield* sessions
@@ -1340,8 +1344,7 @@ const layer = Layer.effect(
           })
 
           // How long to wait before running this turn again after `error`; undefined = do not resume.
-          const resumeWait = (error: SessionV1.Assistant["error"]) =>
-            SessionAutoResume.recoverable(error) ? SessionAutoResume.resumeDelay(autoResumes + 1) : undefined
+          const resumeWait = (error: SessionV1.Assistant["error"]) => SessionAutoResume.wait(error, autoResumes + 1)
           const handle = yield* processor
             .create({
               assistantMessage: msg,
@@ -1592,7 +1595,7 @@ const layer = Layer.effect(
                 message: SessionAutoResume.resumeNote(autoResumes),
                 next: Date.now() + wait,
               })
-              yield* Effect.sleep(`${wait} millis`)
+              yield* SessionAutoResume.sleep(wait)
               yield* status.set(sessionID, { type: "busy" })
               return "continue" as const
             }
