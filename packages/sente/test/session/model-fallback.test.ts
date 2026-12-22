@@ -118,6 +118,49 @@ describe("SessionModelFallback", () => {
     expect(SessionRetry.retryable(cut, "teai")).toBeDefined()
   })
 
+  // Body Ollama returned on 2026-12-22 for an agent model that had been removed.
+  const OLLAMA_MISSING = JSON.stringify({
+    error: { message: "model 'qwen3-coder:30b' not found", type: "not_found_error", param: null, code: null },
+  })
+
+  test("a model the server does not have, or a local model server that is down, counts as absent", () => {
+    expect(
+      SessionModelFallback.absent(
+        api({ statusCode: 404, message: "model 'qwen3-coder:30b' not found", responseBody: OLLAMA_MISSING }),
+      ),
+    ).toBe(true)
+    expect(
+      SessionModelFallback.absent(
+        api({ statusCode: 404, message: "The model `gpt-x` does not exist or you do not have access to it." }),
+      ),
+    ).toBe(true)
+    const refused = (url: string) =>
+      new SessionV1.APIError({
+        message: "Cannot connect to API: Unable to connect. Is the computer able to access the url?",
+        isRetryable: true,
+        metadata: { url },
+      }).toObject()
+    expect(SessionModelFallback.absent(refused("http://127.0.0.1:11438/v1/chat/completions"))).toBe(true)
+    expect(SessionModelFallback.absent(refused("http://192.168.1.20:11434/v1/chat/completions"))).toBe(true)
+  })
+
+  test("other 404s, a remote server that cannot be reached and empty errors are not absent", () => {
+    expect(SessionModelFallback.absent(api({ statusCode: 404, message: "Not Found" }))).toBe(false)
+    expect(SessionModelFallback.absent(api({ statusCode: 500, message: "model 'x' not found" }))).toBe(false)
+    expect(
+      SessionModelFallback.absent(
+        new SessionV1.APIError({
+          message: "Cannot connect to API: Unable to connect.",
+          isRetryable: true,
+          metadata: { url: "https://api.teai.io/v1/chat/completions" },
+        }).toObject(),
+      ),
+    ).toBe(false)
+    expect(SessionModelFallback.absent(undefined)).toBe(false)
+    // Not a block: the model the user picked keeps its error (the caller only uses absent() on fallbacks).
+    expect(SessionModelFallback.switchable(api({ statusCode: 404, responseBody: OLLAMA_MISSING }))).toBe(false)
+  })
+
   test("family is the vendor prefix", () => {
     expect(SessionModelFallback.family("anthropic/claude-sonnet-5")).toBe("anthropic")
     expect(SessionModelFallback.family("z-ai/glm-5.3-flash")).toBe("z-ai")
