@@ -1419,6 +1419,86 @@ describe("session.compaction.process", () => {
     }),
   )
 
+  // On 2026-12-22 the configured compaction model (teai/openai/gpt-6-luna) had no route and every compaction
+  // stopped the session, while the session's own model still answered.
+  for (const item of [
+    {
+      name: "retries the summary on the session model when the compaction model has no route",
+      message:
+        "Generation did not complete: API error (404): Upstream rejected the request: model not available at this provider. Retry shortly.",
+      statusCode: 404,
+      models: ["luna", "test-model"],
+      result: "continue" as const,
+    },
+    {
+      name: "does not switch models for an ordinary compaction failure",
+      message: "Bad request: invalid parameter",
+      statusCode: 400,
+      models: ["luna"],
+      result: "stop" as const,
+    },
+  ]) {
+    itCompaction.instance(item.name, () => {
+      const stub = llm()
+      const models: ModelV2.ID[] = []
+      stub.push((input) => {
+        models.push(input.model.id)
+        return Stream.fail(
+          new APICallError({
+            message: item.message,
+            url: "https://example.com/v1/chat/completions",
+            requestBodyValues: {},
+            statusCode: item.statusCode,
+            responseBody: JSON.stringify({ error: { message: item.message } }),
+            isRetryable: false,
+          }),
+        )
+      })
+      stub.push(reply("summary from the session model", (input) => models.push(input.model.id)))
+      const main = createModel({ context: 100_000, output: 32_000 })
+      const luna = { ...main, id: ModelV2.ID.make("luna") }
+      const provider = ProviderTest.fake({
+        model: main,
+        getModel: (providerID, modelID) =>
+          providerID === ref.providerID && (modelID === main.id || modelID === luna.id)
+            ? Effect.succeed(modelID === luna.id ? luna : main)
+            : Effect.die(new Error(`Unknown test model: ${providerID}/${modelID}`)),
+      })
+      const base = Schema.decodeUnknownSync(ConfigV1.Info)({}) as ConfigV1.Info
+      const config = Layer.succeed(
+        Config.Service,
+        TestConfig.make({ get: () => Effect.succeed({ ...base, agent: { compaction: { model: "test/luna" } } }) }),
+      )
+
+      return Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const session = yield* ssn.create({})
+        const msg = yield* createUserMessage(session.id, "hello")
+        const result = yield* SessionCompaction.use.process({
+          parentID: msg.id,
+          messages: yield* ssn.messages({ sessionID: session.id }),
+          sessionID: session.id,
+          auto: false,
+        })
+
+        const summaries = (yield* ssn.messages({ sessionID: session.id })).filter(
+          (m): m is SessionV1.WithParts & { info: SessionV1.Assistant } =>
+            m.info.role === "assistant" && m.info.summary === true,
+        )
+        expect(result).toBe(item.result)
+        expect(models).toEqual(item.models.map((id) => ModelV2.ID.make(id)))
+        expect(summaries.map((m) => m.info.modelID)).toEqual(item.models.map((id) => ModelV2.ID.make(id)))
+        expect(summaries[0]?.info.error).toBeDefined()
+        if (item.result === "continue") {
+          expect(summaries[1]?.info.error).toBeUndefined()
+          expect(
+            summaries[1]?.parts.some((p) => p.type === "text" && p.text === "summary from the session model"),
+          ).toBe(true)
+        }
+      }).pipe(withCompaction({ llm: stub.llmLayer, provider, config }))
+    })
+  }
+
   itCompaction.instance(
     "stops quickly when aborted during retry backoff",
     () => {

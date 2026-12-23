@@ -5,6 +5,7 @@ import { Session } from "./session"
 import { SessionID, MessageID, PartID } from "./schema"
 import { Provider } from "@/provider/provider"
 import { MessageV2 } from "./message-v2"
+import { SessionModelFallback } from "./model-fallback"
 import { Token } from "@/util/token"
 import { SessionProcessor } from "./processor"
 import { Agent } from "@/agent/agent"
@@ -392,74 +393,104 @@ const layer = Layer.effect(
           .filter(Boolean)
           .join("\n\n")
       const ctx = yield* InstanceState.context
-      const msg: SessionV1.Assistant = {
-        id: MessageID.ascending(),
-        role: "assistant",
-        parentID: input.parentID,
-        sessionID: input.sessionID,
-        mode: "compaction",
-        agent: "compaction",
-        variant: userMessage.model.variant,
-        summary: true,
-        path: {
-          cwd: ctx.directory,
-          root: ctx.worktree,
-        },
-        cost: 0,
-        tokens: {
-          output: 0,
-          input: 0,
-          reasoning: 0,
-          cache: { read: 0, write: 0 },
-        },
-        modelID: model.id,
-        providerID: model.providerID,
-        time: {
-          created: Date.now(),
-        },
-      }
-      yield* session.updateMessage(msg)
-      const processor = yield* processors.create({
-        assistantMessage: msg,
-        sessionID: input.sessionID,
-        model,
-      })
-      const result = yield* processor
-        .process({
-          user: userMessage,
-          agent,
+      // The compaction agent may name its own model (sente.json: agent.compaction.model). When that model has no
+      // route or is missing, the summary is retried once on the model of the user's turn: on 2026-12-22 the
+      // configured teai/openai/gpt-6-luna answered 404 "model not available at this provider" and every
+      // compaction failed (4 times in run 44ada45a), stopping sessions whose own model still answered.
+      const own = agent.model
+        ? yield* provider
+            .getModel(userMessage.model.providerID, userMessage.model.modelID)
+            .pipe(Effect.orElseSucceed(() => undefined))
+        : undefined
+      const spare = own && (own.providerID !== model.providerID || own.id !== model.id) ? own : undefined
+      const retryable = (error: SessionV1.Assistant["error"]) =>
+        SessionModelFallback.switchable(error) || SessionModelFallback.absent(error)
+      const summarize = Effect.fnUntraced(function* (model: Provider.Model, fallback: boolean) {
+        const msg: SessionV1.Assistant = {
+          id: MessageID.ascending(),
+          role: "assistant",
+          parentID: input.parentID,
           sessionID: input.sessionID,
-          tools: {},
-          system: [],
-          messages: [
-            {
-              role: "user",
-              content: [
-                {
-                  type: "text",
-                  text: [
-                    nextPrompt,
-                    ...(compacting.prompt ? ["The following is the conversation history:", conversation] : []),
-                  ]
-                    .filter(Boolean)
-                    .join("\n\n"),
-                },
-              ],
-            },
-          ],
+          mode: "compaction",
+          agent: "compaction",
+          variant: userMessage.model.variant,
+          summary: true,
+          path: {
+            cwd: ctx.directory,
+            root: ctx.worktree,
+          },
+          cost: 0,
+          tokens: {
+            output: 0,
+            input: 0,
+            reasoning: 0,
+            cache: { read: 0, write: 0 },
+          },
+          modelID: model.id,
+          providerID: model.providerID,
+          time: {
+            created: Date.now(),
+          },
+        }
+        yield* session.updateMessage(msg)
+        const processor = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: input.sessionID,
           model,
+          resumes: (error) => fallback && retryable(error),
         })
-        .pipe(
-          Effect.catchIf(DataPolicy.BlockedError.isInstance, (e) =>
-            Effect.gen(function* () {
-              processor.message.error = e.toObject()
-              processor.message.finish = "error"
-              yield* session.updateMessage(processor.message)
-              yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error: processor.message.error })
-              return "stop" as const
-            }),
-          ),
-        )
+        const result = yield* processor
+          .process({
+            user: userMessage,
+            agent,
+            sessionID: input.sessionID,
+            tools: {},
+            system: [],
+            messages: [
+              {
+                role: "user",
+                content: [
+                  {
+                    type: "text",
+                    text: [
+                      nextPrompt,
+                      ...(compacting.prompt ? ["The following is the conversation history:", conversation] : []),
+                    ]
+                      .filter(Boolean)
+                      .join("\n\n"),
+                  },
+                ],
+              },
+            ],
+            model,
+          })
+          .pipe(
+            Effect.catchIf(DataPolicy.BlockedError.isInstance, (e) =>
+              Effect.gen(function* () {
+                processor.message.error = e.toObject()
+                processor.message.finish = "error"
+                yield* session.updateMessage(processor.message)
+                yield* events.publish(Session.Event.Error, {
+                  sessionID: input.sessionID,
+                  error: processor.message.error,
+                })
+                return "stop" as const
+              }),
+            ),
+          )
+        return { processor, result }
+      })
+      const first = yield* summarize(model, spare !== undefined)
+      const retry = spare !== undefined && first.result === "stop" && retryable(first.processor.message.error)
+      if (retry) {
+        yield* Effect.logWarning("compaction model failed, retrying on the session model", {
+          "session.id": input.sessionID,
+          failed: `${model.providerID}/${model.id}`,
+          next: `${spare.providerID}/${spare.id}`,
+        })
+        yield* session.updateMessage(first.processor.message)
+      }
+      const { processor, result } = retry ? yield* summarize(spare, false) : first
 
       if (result === "compact") {
         processor.message.error = new SessionV1.ContextOverflowError({
