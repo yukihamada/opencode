@@ -736,6 +736,89 @@ it.instance("loop moves to another model family when the provider does not offer
   }),
 )
 
+// 2026-12-22: after teai refused the main model, the fallback landed on an agent's Ollama model that had been
+// removed (`404 model 'qwen3-coder:30b' not found`) and the turn ended with other configured models untried.
+const threeModels = (url: string) => {
+  const base = providerCfg(url)
+  const model = base.provider.test.models["test-model"]
+  return {
+    ...base,
+    model: "test/alpha/main",
+    small_model: "test/beta/backup",
+    agent: { coder: { model: "test/gamma/third" } },
+    provider: {
+      test: {
+        ...base.provider.test,
+        models: {
+          "alpha/main": { ...model, id: "alpha/main" },
+          "beta/backup": { ...model, id: "beta/backup" },
+          "gamma/third": { ...model, id: "gamma/third" },
+        },
+      },
+    },
+  }
+}
+const notFound = (id: string) => ({ error: { message: `model '${id}' not found`, type: "not_found_error" } })
+
+it.instance("loop skips a fallback model the server does not have and tries the next one", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(threeModels)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* llm.push(
+      raw({
+        chunks: [
+          {
+            error: {
+              message:
+                "Generation did not complete: API error (404): Upstream rejected the request: model not available at this provider. Retry shortly.",
+              type: "upstream_error",
+              code: "generation_failed",
+            },
+          },
+        ],
+      }),
+    )
+    yield* llm.error(404, notFound("beta/backup"))
+    yield* llm.text("done by third")
+
+    const result = yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("alpha/main") },
+      parts: [{ type: "text", text: "hello" }],
+    })
+
+    expect((yield* llm.inputs).map((input) => input.model)).toEqual(["alpha/main", "beta/backup", "gamma/third"])
+    expect(result.info.role === "assistant" && result.info.modelID).toBe(ModelV2.ID.make("gamma/third"))
+    expect(result.info.role === "assistant" && result.info.error).toBeUndefined()
+    expect(result.parts).toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: "text", text: "done by third" })]),
+    )
+  }),
+)
+
+it.instance("loop reports a missing model the user picked instead of moving to another model", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(threeModels)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* llm.error(404, notFound("alpha/main"))
+
+    const result = yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("alpha/main") },
+      parts: [{ type: "text", text: "hello" }],
+    })
+
+    expect((yield* llm.inputs).map((input) => input.model)).toEqual(["alpha/main"])
+    expect(result.info.role === "assistant" && result.info.error?.name).toBe("APIError")
+  }),
+)
+
 it.instance("loop surfaces length finishes as output-length errors once continuations are exhausted", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(providerCfg)

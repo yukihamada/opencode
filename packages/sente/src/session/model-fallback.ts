@@ -1,6 +1,8 @@
 export * as SessionModelFallback from "./model-fallback"
 
 import type { SessionV1 } from "@sente-ai/core/v1/session"
+import { isRecord } from "@/util/record"
+import { SessionNetwork } from "./network"
 
 /**
  * Switching to another model when the upstream of the current one is blocked.
@@ -55,6 +57,27 @@ export function outputBlocked(error: SessionV1.Assistant["error"] | undefined): 
 /** Whether the turn should continue on a model from another family instead of failing or waiting. */
 export function switchable(error: SessionV1.Assistant["error"] | undefined): boolean {
   return blocked(error) || outputBlocked(error)
+}
+
+/**
+ * Whether the model is simply not there: the server does not have it (404 "model 'X' not found", OpenAI's
+ * "model_not_found") or the model server on this machine or LAN is not running. On 2026-12-22 the daily run
+ * fell through four blocked teai models to `ollama/qwen3-coder:30b`, an agent model that had been removed from
+ * Ollama, and the turn ended there with teai/auto and an installed local model still untried. The next
+ * candidate, qwen-local on 127.0.0.1:11438, was not running either. Neither comes back by waiting.
+ * The caller only switches on this while already on a fallback candidate: for a model the user picked, the
+ * error is theirs to see, and moving a local model's turn to a cloud model would send it off the machine.
+ */
+const MISSING = /\bmodel\b.{0,200}\b(?:not found|does not exist)|model_not_found/is
+
+export function absent(error: SessionV1.Assistant["error"] | undefined): boolean {
+  const data = (error as { data?: Record<string, unknown> } | undefined)?.data
+  if (!data) return false
+  if (data.statusCode === 404) return texts(error).some((value) => MISSING.test(value))
+  const url = isRecord(data.metadata) ? data.metadata.url : undefined
+  if (typeof url !== "string" || !SessionNetwork.noResponse(error)) return false
+  const host = SessionNetwork.probeHost({ url }, {})
+  return SessionNetwork.loopback(host) || SessionNetwork.privateHost(host)
 }
 
 function texts(error: SessionV1.Assistant["error"] | undefined) {

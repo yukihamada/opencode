@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test"
 import { base64Encode } from "@sente-ai/core/util/encode"
-import { mockOpenCodeServer } from "../utils/mock-server"
+import { mockSenteServer } from "../utils/mock-server"
 import { expectAppVisible, expectSessionTitle } from "../utils/waits"
 
 const directory = "C:/OpenCode/ReviewLineCommentRegression"
@@ -87,7 +87,7 @@ test("stages a submitted line comment in the prompt context", async ({ page }) =
 
 async function openReview(page: Page) {
   await page.setViewportSize({ width: 700, height: 900 })
-  await mockOpenCodeServer(page, {
+  await mockSenteServer(page, {
     protocol: "v2",
     directory,
     project: {

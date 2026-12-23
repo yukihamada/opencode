@@ -1345,13 +1345,17 @@ const layer = Layer.effect(
 
           // How long to wait before running this turn again after `error`; undefined = do not resume.
           const resumeWait = (error: SessionV1.Assistant["error"]) => SessionAutoResume.wait(error, autoResumes + 1)
+          // A fallback candidate that is not installed or not running is skipped like a blocked one (see
+          // SessionModelFallback.absent); the model the user picked still reports the error.
+          const switchable = (error: SessionV1.Assistant["error"]) =>
+            SessionModelFallback.switchable(error) || (fallback !== undefined && SessionModelFallback.absent(error))
           const handle = yield* processor
             .create({
               assistantMessage: msg,
               sessionID,
               model,
               resumes: (error) =>
-                resumeWait(error) !== undefined || (SessionModelFallback.switchable(error) && !fallbackExhausted),
+                resumeWait(error) !== undefined || (switchable(error) && !fallbackExhausted),
             })
             .pipe(Effect.onInterrupt(() => finalizeInterruptedAssistant))
 
@@ -1538,7 +1542,7 @@ const layer = Layer.effect(
               }
             }
 
-            if (result === "stop" && SessionModelFallback.switchable(handle.message.error)) {
+            if (result === "stop" && switchable(handle.message.error)) {
               // The upstream account behind this model is blocked (balance or key), or teai kept blocking
               // its output. Retrying the same model cannot help, so continue on another configured model
               // from a different family.
@@ -1565,7 +1569,11 @@ const layer = Layer.effect(
                   "session.id": sessionID,
                   from: model.api.id,
                   to: next.label,
-                  reason: output ? "output_blocked" : "upstream_blocked",
+                  reason: output
+                    ? "output_blocked"
+                    : SessionModelFallback.blocked(handle.message.error)
+                      ? "upstream_blocked"
+                      : "model_absent",
                 })
                 yield* status.set(sessionID, {
                   type: "retry",

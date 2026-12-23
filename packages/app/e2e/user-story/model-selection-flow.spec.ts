@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test"
-import { mockOpenCodeServer } from "../utils/mock-server"
+import { mockSenteServer } from "../utils/mock-server"
 import { expectAppVisible } from "../utils/waits"
 
 const directory = "C:/OpenCode/NewProject"
@@ -9,7 +9,7 @@ test("creates a session in a new project, connects OpenCode Go, and selects its 
   let pendingGo = false
   const connections: Array<{ integrationID: string; body: unknown }> = []
 
-  await mockOpenCodeServer(page, {
+  await mockSenteServer(page, {
     directory,
     project: {
       id: "proj_model_selection_flow",
@@ -65,7 +65,7 @@ test("creates a session in a new project, connects OpenCode Go, and selects its 
   })
   await page.addInitScript(() => {
     localStorage.setItem("settings.v3", JSON.stringify({ general: { newLayoutDesigns: true } }))
-    localStorage.setItem("opencode.global.dat:server", JSON.stringify({ projects: { local: [] } }))
+    localStorage.setItem("sente.global.dat:server", JSON.stringify({ projects: { local: [] } }))
   })
 
   await page.goto("/")
