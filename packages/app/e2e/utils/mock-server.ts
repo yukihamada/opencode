@@ -30,7 +30,7 @@ export interface MockServerConfig {
   sessionStatus?: Record<string, unknown> | (() => Record<string, unknown>)
 }
 
-export async function mockOpenCodeServer(page: Page, config: MockServerConfig) {
+export async function mockSenteServer(page: Page, config: MockServerConfig) {
   const cursors = new Map<string, string>()
   let nextCursor = 0
   const staticRoutes: Record<string, unknown> = {
