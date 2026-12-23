@@ -213,6 +213,22 @@ export function TabNavItem(props: {
           event.preventDefault()
           event.stopPropagation()
         }}
+        onKeyDown={(event) => {
+          // Some engines do not synthesize a contextmenu event for the keyboard
+          // context-menu keys, so open the menu from the focused tab ourselves.
+          if (event.key !== "ContextMenu" && !(event.key === "F10" && event.shiftKey)) return
+          event.preventDefault()
+          event.stopPropagation()
+          const rect = event.currentTarget.getBoundingClientRect()
+          event.currentTarget.dispatchEvent(
+            new MouseEvent("contextmenu", {
+              bubbles: true,
+              cancelable: true,
+              clientX: rect.left + rect.width / 2,
+              clientY: rect.top + rect.height / 2,
+            }),
+          )
+        }}
         onMouseDown={(event) => {
           // Navigate on mousedown to shave the press-release delay off tab switches.
           if (event.button !== 0) return
