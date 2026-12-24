@@ -1165,6 +1165,13 @@ const scenarios: Scenario[] = [
     .seeded((ctx) => ctx.session({ title: "Status session" }))
     .json(200, object),
   http.protected
+    .get("/session/btw-spend", "session.btwSpend")
+    .at((ctx) => ({ path: "/session/btw-spend?since=0", headers: ctx.headers() }))
+    .json(200, (body) => {
+      object(body)
+      check(body.usd === 0 && body.partial === false, "a project with no side questions should have zero spend")
+    }),
+  http.protected
     .post("/session", "session.create")
     .mutating()
     .at((ctx) => ({ path: "/session", headers: ctx.headers(), body: { title: "Created session" } }))
@@ -1473,6 +1480,25 @@ const scenarios: Scenario[] = [
       "status",
     ),
   http.protected
+    .post("/session/{sessionID}/btw", "session.btw")
+    .withLlm()
+    .seeded((ctx) =>
+      Effect.gen(function* () {
+        const session = yield* ctx.session({ title: "Side question session" })
+        yield* ctx.llmText("side answer")
+        return session
+      }),
+    )
+    .at((ctx) => ({
+      path: route("/session/{sessionID}/btw", { sessionID: ctx.state.id }),
+      headers: ctx.headers(),
+      body: { question: "What is this session about?", model: { providerID: "test", modelID: "test-model" } },
+    }))
+    .json(200, (body) => {
+      object(body)
+      check(body.text === "side answer", `side question should return the fake LLM answer: ${body.error}`)
+    }),
+  http.protected
     .post("/session/{sessionID}/prompt_async", "session.prompt_async")
     .preserveDatabase()
     .withLlm()
@@ -1745,6 +1771,7 @@ const scenarios: Scenario[] = [
 const llmScenarios = new Set([
   "session.init",
   "session.prompt",
+  "session.btw",
   "session.prompt_async",
   "session.command",
   "session.summarize",
