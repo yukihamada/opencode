@@ -11,6 +11,14 @@ process.env.XDG_CONFIG_HOME = path.join(exerciseGlobalRoot, "config")
 process.env.XDG_STATE_HOME = path.join(exerciseGlobalRoot, "state")
 process.env.XDG_CACHE_HOME = path.join(exerciseGlobalRoot, "cache")
 process.env.SENTE_DISABLE_SHARE = "true"
+// Like test/preload.ts: without this, a developer's ~/.sente/sente.jsonc and SENTE_CONFIG (always set when the
+// exerciser runs from Sente's own shell) replace the scenarios' fake provider, so LLM routes fail only locally.
+process.env.SENTE_TEST_HOME = path.join(exerciseGlobalRoot, "home")
+process.env.SENTE_TEST_MANAGED_CONFIG_DIR = path.join(exerciseGlobalRoot, "managed")
+for (const key of ["SENTE_CONFIG", "SENTE_CONFIG_DIR", "SENTE_CONFIG_CONTENT", "SENTE_TUI_CONFIG"]) delete process.env[key]
+// Flag reads these two once at import, and it is already imported above.
+Flag.SENTE_CONFIG = undefined
+Flag.SENTE_CONFIG_CONTENT = undefined
 export const exerciseConfigDirectory = path.join(exerciseGlobalRoot, "config", "sente")
 export const exerciseDataDirectory = path.join(exerciseGlobalRoot, "data", "sente")
 
