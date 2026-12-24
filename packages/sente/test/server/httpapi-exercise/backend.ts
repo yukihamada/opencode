@@ -1,6 +1,9 @@
 import { ConfigProvider, Effect, Layer } from "effect"
 import { HttpRouter } from "effect/unstable/http"
+import { mkdirSync } from "fs"
+import path from "path"
 import { parse } from "./assertions"
+import { exerciseGlobalRoot } from "./environment"
 import { runtime, type Runtime } from "./runtime"
 import type { ActiveScenario, BackendApp, CallResult, CaptureMode, SeededContext } from "./types"
 
@@ -93,6 +96,9 @@ function toAuthProbeRequest(scenario: ActiveScenario, credentials: "missing" | "
   }
   const headers = {
     ...(spec.body === undefined ? {} : { "content-type": "application/json" }),
+    // Probes have no scenario project; without a directory the instance is process.cwd(), so a valid
+    // PATCH /config probe wrote config.json into the package the exerciser was started from.
+    "x-sente-directory": authProbeDirectory(),
     ...spec.headers,
     ...(credentials === "valid" ? { authorization: basic("sente", "secret") } : {}),
   }
@@ -102,6 +108,12 @@ function toAuthProbeRequest(scenario: ActiveScenario, credentials: "missing" | "
     body: spec.body === undefined ? undefined : JSON.stringify(spec.body),
     signal,
   })
+}
+
+function authProbeDirectory() {
+  const directory = path.join(exerciseGlobalRoot, "auth-probe")
+  mkdirSync(directory, { recursive: true })
+  return directory
 }
 
 function basic(username: string, password: string) {
