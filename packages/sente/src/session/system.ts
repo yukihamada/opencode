@@ -50,6 +50,15 @@ export const REPORTING = [
   `- Before reporting that a tool operation was blocked or could not be completed, check the tool results for that same operation and target. If a later attempt completed the same operation, report the successful outcome and mention the earlier failure only if it still matters.`,
 ].join("\n")
 
+// Every provider prompt used to open with "You are OpenCode". On 20261225 the user's rules allowed
+// commits in Sente but limited "the OpenCode V2 harness" to read-only git, so the model (and the model
+// that took over) applied the wrong section and left a finished fix uncommitted. This also covers
+// agents with a custom prompt, which never see the provider prompt.
+export const IDENTITY = [
+  `You are running in Sente, the coding agent started with the \`sente\` command.`,
+  `Sente is a fork of OpenCode, so its source code, file names, and docs may still say "opencode", but it is a separate harness. When instructions apply to a named harness, follow the ones for Sente and the ones for all harnesses; sections scoped to another harness (OpenCode, OpenCode V2, Claude Code, Codex) are not about this session. Tool permission results always apply.`,
+].join("\n")
+
 export function provider(model: Provider.Model) {
   if (model.api.id.includes("muse")) {
     const name = model.api.id.includes("muse-glimmer") ? "Muse Glimmer" : "Muse Spark"
@@ -113,6 +122,7 @@ const layer = Layer.effect(
               )
             : []
         return [
+          IDENTITY,
           [
             `You are powered by the model named ${model.api.id}. The exact model ID is ${model.providerID}/${model.api.id}`,
             `Here is some useful information about the environment you are running in:`,

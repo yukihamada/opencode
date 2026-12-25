@@ -113,6 +113,38 @@ describe("session.system", () => {
     }
   })
 
+  test("no provider prompt introduces the agent as OpenCode", () => {
+    // 20261225: told it was OpenCode, the model followed the user's rules for the OpenCode V2 harness
+    // (read-only git) and refused to commit a finished fix.
+    for (const id of [
+      "openai/gpt-6.2-sol",
+      "gpt-5.2-codex",
+      "gpt-5.2",
+      "gpt-4.1",
+      "gemini-3-pro",
+      "anthropic/claude-fable-5.1",
+      "trinity-large",
+      "kimi-k3",
+      "muse-spark-1.2",
+      "auto",
+    ]) {
+      const prompt = SystemPrompt.provider({ api: { id } } as Provider.Model)[0]
+      expect(prompt.slice(0, 200)).toMatch(/You are Sente\b|powered by Sente\b/)
+      // Repository URLs are the only place the upstream name may remain.
+      expect(prompt.replace(/https:\/\/\S+/g, "")).not.toMatch(/opencode/i)
+    }
+  })
+
+  it.instance("the environment block tells every agent which harness it runs in", () =>
+    Effect.gen(function* () {
+      const prompt = yield* SystemPrompt.Service
+      const env = yield* prompt.environment({ providerID: "teai", api: { id: "auto" } } as Provider.Model)
+      expect(env[0]).toContain("You are running in Sente")
+      expect(env[0]).toContain("sections scoped to another harness")
+      expect(env[0]).toContain("Tool permission results always apply.")
+    }),
+  )
+
   it.instance("every model gets the reporting rules through the environment block", () =>
     // 20261209: a model reported a fail-first check it never ran (the rule then lived in default.txt).
     // 20261218: the default teai/openai/gpt-6.2-sol uses gpt-astra.txt, so it never saw that rule, and it
