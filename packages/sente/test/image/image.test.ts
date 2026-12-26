@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, test } from "bun:test"
 import { LayerNode } from "@sente-ai/core/effect/layer-node"
 import { Cause, Effect, Exit } from "effect"
 import { Image } from "@/image/image"
@@ -96,6 +96,21 @@ describe("Image", () => {
     }),
   )
 
+  it.effect("makes images small enough for teai's request limit", () =>
+    Effect.gen(function* () {
+      const data = Buffer.from(
+        yield* Effect.promise(() =>
+          Bun.file(path.join(import.meta.dir, "fixtures", "picture-5mb-base64.png")).arrayBuffer(),
+        ),
+      )
+      const image = yield* Image.Service
+      const result = yield* image.normalize(part("image/png", data.toString("base64")), "teai")
+
+      expect(result.url.startsWith(`data:${result.mime};base64,`)).toBe(true)
+      expect(result.url.length).toBeLessThan(401_000)
+    }),
+  )
+
   tiny.effect("fails with a typed size error when no resized candidate fits", () =>
     Effect.gen(function* () {
       const photon = yield* Effect.promise(() => import("@silvia-odwyer/photon-node"))
@@ -118,4 +133,19 @@ describe("Image", () => {
       }
     }),
   )
+})
+
+// Release binaries embed the wasm and tell photon where it is. The dependency patch kept reading the pre-rename
+// global, so every release logged ENOENT for the CI runner's node_modules and never resized an image.
+test("photon loads its wasm from the path the resizer sets", () => {
+  const result = Bun.spawnSync(
+    [
+      process.execPath,
+      "-e",
+      `globalThis.__SENTE_PHOTON_WASM_PATH = "/missing/embedded.wasm"; await import("@silvia-odwyer/photon-node")`,
+    ],
+    { cwd: import.meta.dir },
+  )
+  expect(result.exitCode).not.toBe(0)
+  expect(result.stderr.toString()).toContain("/missing/embedded.wasm")
 })
