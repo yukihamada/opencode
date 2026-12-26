@@ -984,6 +984,113 @@ it.instance("provider overflow auto-compacts and replays the request with identi
   }),
 )
 
+const BODY_LIMIT = 1024 * 1024
+const bodySize = (hit: { body: Record<string, unknown> }) => Buffer.byteLength(JSON.stringify(hit.body))
+
+// A session that has read two screenshots, then gets "やって". Each request over 1 MiB is answered the way teai
+// answers it: the body is read as empty.
+const screenshotSession = Effect.fnUntraced(function* (providerID: string) {
+  const { llm } = yield* useServerConfig((url) => {
+    const base = providerCfg(url)
+    const model = base.provider.test.models["test-model"]
+    return {
+      ...base,
+      permission: { request_cost: "allow" },
+      provider: {
+        [providerID]: {
+          ...base.provider.test,
+          models: { "test-model": { ...model, attachment: true, modalities: { input: ["text", "image"], output: ["text"] } } },
+        },
+      },
+    }
+  })
+  const prompt = yield* SessionPrompt.Service
+  const sessions = yield* Session.Service
+  const chat = yield* sessions.create({ title: "Pinned" })
+  const seeded = yield* seed(chat.id, { finish: "tool-calls" })
+  yield* Effect.forEach(["390.png", "320.png"], (filename, index) =>
+    sessions.updatePart({
+      id: PartID.ascending(),
+      messageID: seeded.assistant.id,
+      sessionID: chat.id,
+      type: "tool",
+      callID: `read-${filename}`,
+      tool: "read",
+      state: {
+        status: "completed",
+        input: { filePath: filename },
+        output: "Image read successfully",
+        title: filename,
+        metadata: {},
+        time: { start: 1, end: 2 },
+        attachments: [
+          {
+            id: PartID.ascending(),
+            messageID: seeded.assistant.id,
+            sessionID: chat.id,
+            type: "file",
+            mime: "image/png",
+            filename,
+            // Both fit on their own; together they do not.
+            url: `data:image/png;base64,${["a", "b"][index].repeat(640_000)}`,
+          },
+        ],
+      },
+    }),
+  )
+  yield* prompt.prompt({
+    sessionID: chat.id,
+    agent: "build",
+    model: { providerID: ProviderV2.ID.make(providerID), modelID: ref.modelID },
+    noReply: true,
+    parts: [{ type: "text", text: "やって" }],
+  })
+  yield* llm.pushMatch(
+    (hit) => bodySize(hit) > BODY_LIMIT,
+    httpError(400, {
+      error: {
+        code: "invalid_request",
+        message: "Invalid JSON: EOF while parsing a value at line 1 column 0",
+        type: "invalid_request_error",
+      },
+    }),
+  )
+  return { llm, prompt, chat }
+})
+
+// 2026-12-25 ses_d4f01b8f: two screenshots pushed the request over the limit, and every later message (even
+// "やって") failed the same way.
+it.instance("a teai session whose images outgrow the body limit sends the newest image only", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, chat } = yield* screenshotSession("teai")
+    yield* llm.push(reply().text("done").stop())
+    const result = yield* prompt.loop({ sessionID: chat.id })
+
+    expect(result.info.role === "assistant" && result.info.error).toBeFalsy()
+    const hits = yield* llm.hits
+    expect(hits.length).toBe(1)
+    expect(bodySize(hits[0])).toBeLessThan(BODY_LIMIT)
+    const body = JSON.stringify(hits[0].body)
+    expect(body).toContain("b".repeat(1000))
+    expect(body).not.toContain("a".repeat(1000))
+    expect(body).toContain("390.png\\\" was left out")
+  }),
+)
+
+it.instance("a request the server read as empty is compacted and sent again", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, chat } = yield* screenshotSession("test")
+    yield* llm.push(reply().text("summary of the conversation").stop())
+    yield* llm.push(reply().text("done").stop())
+    const result = yield* prompt.loop({ sessionID: chat.id })
+
+    expect(result.info.role === "assistant" && result.info.error).toBeFalsy()
+    expect(result.parts.some((part) => part.type === "text" && part.text === "done")).toBe(true)
+    // Rejected with the images, then the summary, then the turn again without them.
+    expect((yield* llm.hits).map((hit) => bodySize(hit) > BODY_LIMIT)).toEqual([true, false, false])
+  }),
+)
+
 noLLMServer.instance.skip(
   "prompt emits v2 prompted and synthetic events (v2 projector disabled)",
   () =>

@@ -11,6 +11,7 @@ import type { Provider } from "@/provider/provider"
 import { ProviderTransform } from "@/provider/transform"
 import { SystemPrompt } from "../system"
 import { DataPolicy } from "@/config/data-policy"
+import { SessionEscalation } from "../escalation"
 import { InstallationVersion } from "@sente-ai/core/installation/version"
 import { Effect, Record } from "effect"
 import { jsonSchema, tool as aiTool, type ModelMessage, type Tool } from "ai"
@@ -201,6 +202,16 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
     })
   }
 
+  if (input.model.providerID.startsWith("teai")) {
+    const fitted = fitMedia(messages, REQUEST_MAX_BYTES - bytes(tools))
+    if (fitted.omitted > 0)
+      yield* Effect.logWarning("omitted media to fit the request size limit", {
+        "session.id": input.sessionID,
+        omitted: fitted.omitted,
+      })
+    messages = fitted.messages
+  }
+
   const opencodeProjectID = input.model.providerID.startsWith("sente")
     ? (yield* InstanceState.context).project.id
     : undefined
@@ -240,6 +251,65 @@ function resolveTools(input: Pick<PrepareInput, "tools" | "agent" | "permission"
     Permission.merge(input.agent.permission, input.permission ?? []),
   )
   return Record.filter(input.tools, (_, k) => input.user.tools?.[k] !== false && !disabled.has(k))
+}
+
+// teai fails every request over 1 MiB (see bodyDropped in provider/error.ts). Images stay in the history, so one
+// more screenshot used to end the session for good. The gap to 1 MiB covers the wire format's extra escaping.
+const REQUEST_MAX_BYTES = 900_000
+
+function bytes(value: unknown) {
+  return (SessionEscalation.requestTokens(value) ?? 0) * 3
+}
+
+/**
+ * Replaces images and PDFs with a note until the messages fit in `limit` bytes: first those that could never fit,
+ * then the oldest. Text is left alone; if it is too large by itself, compaction handles the rejected request.
+ */
+export function fitMedia(messages: ModelMessage[], limit: number) {
+  const excess = bytes(messages) - limit
+  if (excess <= 0) return { messages, omitted: 0 }
+  const media = messages
+    .flatMap((msg): object[] => {
+      if (msg.role === "user" && Array.isArray(msg.content)) return msg.content.filter(isMediaPart)
+      if (msg.role !== "tool") return []
+      return msg.content.flatMap((part) =>
+        part.type === "tool-result" && part.output.type === "content" ? part.output.value.filter(isMediaPart) : [],
+      )
+    })
+    .map((part) => ({ part, size: bytes(part) }))
+  const omit = new Set<object>()
+  let remaining = excess
+  for (const item of [...media.filter((x) => x.size > limit), ...media.filter((x) => x.size <= limit)]) {
+    if (remaining <= 0) break
+    omit.add(item.part)
+    remaining -= item.size
+  }
+  const replace = <T extends object>(part: T) =>
+    omit.has(part) ? { type: "text" as const, text: omittedNote(part) } : part
+  return {
+    omitted: omit.size,
+    messages: messages.map((msg): ModelMessage => {
+      if (msg.role === "user" && Array.isArray(msg.content)) return { ...msg, content: msg.content.map(replace) }
+      if (msg.role !== "tool") return msg
+      return {
+        ...msg,
+        content: msg.content.map((part) =>
+          part.type === "tool-result" && part.output.type === "content"
+            ? { ...part, output: { ...part.output, value: part.output.value.map(replace) } }
+            : part,
+        ),
+      }
+    }),
+  }
+}
+
+function isMediaPart(part: { type: string }) {
+  return ["file", "image", "media", "file-data", "image-data"].includes(part.type)
+}
+
+function omittedNote(part: object) {
+  const name = "filename" in part && typeof part.filename === "string" ? `"${part.filename}"` : "An attachment"
+  return `[${name} was left out: this conversation's attachments exceed the 1 MB request limit. If you still need it, make a smaller copy (for example a JPEG under 300 KB) and read that. Do not read the original again.]`
 }
 
 export function hasToolCalls(messages: ModelMessage[]): boolean {
