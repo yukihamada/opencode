@@ -27,6 +27,7 @@
     },
     "@sente-ai/app#test": {
       "dependsOn": ["^build"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/.github/workflows/test.yml"],
       "outputs": []
     },
     "@sente-ai/ui#test": {
