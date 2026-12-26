@@ -1063,7 +1063,7 @@ const layer = Layer.effect(
 
       const parts = yield* Effect.forEach(resolvedParts, (part) =>
         part.type === "file" && part.mime.startsWith("image/")
-          ? image.normalize(part).pipe(
+          ? image.normalize(part, info.model.providerID).pipe(
               Effect.catchIf(
                 (error) => error instanceof Image.ResizerUnavailableError,
                 () => Effect.succeed(part),

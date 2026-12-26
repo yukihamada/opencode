@@ -8,6 +8,8 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 
 const MAX_BASE64_BYTES = 5 * 1024 * 1024
+// teai accepts 1 MiB for the whole request, so two images and the conversation have to fit together.
+const TEAI_MAX_BASE64_BYTES = 400_000
 const MAX_WIDTH = 2000
 const MAX_HEIGHT = 2000
 const AUTO_RESIZE = true
@@ -51,7 +53,8 @@ export class SizeError extends Schema.TaggedErrorClass<SizeError>()("ImageSizeEr
 export type Error = ResizerUnavailableError | InvalidDataUrlError | DecodeError | SizeError
 
 export interface Interface {
-  readonly normalize: (input: SessionV1.FilePart) => Effect.Effect<SessionV1.FilePart, Error>
+  /** `providerID` is where the image is sent; teai gets smaller images. */
+  readonly normalize: (input: SessionV1.FilePart, providerID?: string) => Effect.Effect<SessionV1.FilePart, Error>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@sente/Image") {}
@@ -72,13 +75,17 @@ const layer = Layer.effect(
       ),
     )
 
-    const normalize = Effect.fn("Image.normalize")(function* (input: SessionV1.FilePart) {
+    const normalize = Effect.fn("Image.normalize")(function* (input: SessionV1.FilePart, providerID?: string) {
       const image = (yield* config.get()).attachment?.image
+      const autoResize = image?.auto_resize ?? AUTO_RESIZE
       const info = {
-        autoResize: image?.auto_resize ?? AUTO_RESIZE,
+        autoResize,
         maxWidth: image?.max_width ?? MAX_WIDTH,
         maxHeight: image?.max_height ?? MAX_HEIGHT,
-        maxBase64Bytes: image?.max_base64_bytes ?? MAX_BASE64_BYTES,
+        maxBase64Bytes: Math.min(
+          image?.max_base64_bytes ?? MAX_BASE64_BYTES,
+          autoResize && providerID?.startsWith("teai") ? TEAI_MAX_BASE64_BYTES : Infinity,
+        ),
       }
       if (!input.url.startsWith("data:") || !input.url.includes(";base64,"))
         return yield* new InvalidDataUrlError({ url: input.url })

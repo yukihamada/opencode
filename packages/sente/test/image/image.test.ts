@@ -96,6 +96,21 @@ describe("Image", () => {
     }),
   )
 
+  it.effect("makes images small enough for teai's request limit", () =>
+    Effect.gen(function* () {
+      const data = Buffer.from(
+        yield* Effect.promise(() =>
+          Bun.file(path.join(import.meta.dir, "fixtures", "picture-5mb-base64.png")).arrayBuffer(),
+        ),
+      )
+      const image = yield* Image.Service
+      const result = yield* image.normalize(part("image/png", data.toString("base64")), "teai")
+
+      expect(result.url.startsWith(`data:${result.mime};base64,`)).toBe(true)
+      expect(result.url.length).toBeLessThan(401_000)
+    }),
+  )
+
   tiny.effect("fails with a typed size error when no resized candidate fits", () =>
     Effect.gen(function* () {
       const photon = yield* Effect.promise(() => import("@silvia-odwyer/photon-node"))
