@@ -154,6 +154,19 @@ export function parseStreamError(input: unknown): ParsedStreamError | undefined 
   }
 }
 
+// teai's API passes an empty body on when a request is over 1 MiB (its sensitive_topic_notice middleware), so
+// instead of 413 the answer is 400 "Invalid JSON: EOF ... at line 1 column 0". Sente never sends an empty body,
+// and resending the same history fails forever, so a request near that size is handled like a 413.
+const DROPPED_BODY_MIN_BYTES = 1_000_000
+
+function bodyDropped(message: string, error: APICallError) {
+  return (
+    error.statusCode === 400 &&
+    message.includes("Invalid JSON: EOF while parsing a value at line 1 column 0") &&
+    Buffer.byteLength(JSON.stringify(error.requestBodyValues) ?? "") >= DROPPED_BODY_MIN_BYTES
+  )
+}
+
 export type ParsedAPICallError =
   | {
       type: "context_overflow"
@@ -173,7 +186,12 @@ export type ParsedAPICallError =
 export function parseAPICallError(input: { providerID: ProviderV2.ID; error: APICallError }): ParsedAPICallError {
   const m = message(input.providerID, input.error)
   const body = json(input.error.responseBody)
-  if (isContextOverflow(m) || input.error.statusCode === 413 || body?.error?.code === "context_length_exceeded") {
+  if (
+    isContextOverflow(m) ||
+    input.error.statusCode === 413 ||
+    body?.error?.code === "context_length_exceeded" ||
+    bodyDropped(m, input.error)
+  ) {
     return {
       type: "context_overflow",
       message: m,

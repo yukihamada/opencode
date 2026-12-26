@@ -6315,3 +6315,67 @@ describe("ProviderTransform.options - kimi family adaptive thinking", () => {
     expect(result.thinking).toBeUndefined()
   })
 })
+
+describe("LLMRequestPrep.fitMedia", () => {
+  const image = (filename: string, size: number) => ({
+    type: "file" as const,
+    mediaType: "image/png",
+    filename,
+    data: `data:image/png;base64,${"a".repeat(size)}`,
+  })
+  const kept = (result: ReturnType<typeof LLMRequestPrep.fitMedia>) =>
+    result.messages.flatMap((msg) =>
+      Array.isArray(msg.content) ? msg.content.flatMap((part) => (part.type === "file" ? [part.filename] : [])) : [],
+    )
+
+  test("returns the same messages when they fit", () => {
+    const messages: ModelMessage[] = [{ role: "user", content: [image("a.png", 1000)] }]
+    expect(LLMRequestPrep.fitMedia(messages, 10_000)).toEqual({ messages, omitted: 0 })
+  })
+
+  test("drops an image that can never fit before older ones that can", () => {
+    const messages: ModelMessage[] = [
+      { role: "user", content: [image("old.png", 2000)] },
+      { role: "user", content: [image("huge.png", 50_000), image("new.png", 2000)] },
+    ]
+    const result = LLMRequestPrep.fitMedia(messages, 10_000)
+    expect(kept(result)).toEqual(["old.png", "new.png"])
+    expect(JSON.stringify(result.messages)).toContain("huge.png")
+  })
+
+  test("drops the oldest images first and leaves text alone", () => {
+    const messages: ModelMessage[] = [
+      { role: "user", content: [{ type: "text", text: "look" }, image("1.png", 4000), image("2.png", 4000)] },
+      { role: "user", content: [image("3.png", 4000)] },
+    ]
+    const result = LLMRequestPrep.fitMedia(messages, 10_000)
+    expect(kept(result)).toEqual(["2.png", "3.png"])
+    expect(result.messages[0].content).toContainEqual({ type: "text", text: "look" })
+  })
+
+  test("drops media inside tool results", () => {
+    const messages: ModelMessage[] = [
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "call",
+            toolName: "read",
+            output: {
+              type: "content",
+              value: [
+                { type: "text", text: "Image read successfully" },
+                { type: "media", mediaType: "image/png", data: "a".repeat(50_000) },
+              ],
+            },
+          },
+        ],
+      },
+    ]
+    const result = LLMRequestPrep.fitMedia(messages, 10_000)
+    expect(result.omitted).toBe(1)
+    expect(JSON.stringify(result.messages).length).toBeLessThan(1000)
+    expect(JSON.stringify(result.messages)).toContain("Image read successfully")
+  })
+})

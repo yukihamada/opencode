@@ -86,7 +86,8 @@ jobs:
       matrix:
         settings:
           - name: linux
-            host: ubuntu-latest
+            # Playwright 1.59 cannot download Chromium for Ubuntu 26.04.
+            host: ubuntu-24.04
           - name: windows
             host: windows-latest
     runs-on: ${{ matrix.settings.host }}

@@ -1517,6 +1517,37 @@ describe("session.message-v2.fromError", () => {
     expect(SessionV1.ContextOverflowError.isInstance(result)).toBe(true)
   })
 
+  // teai's notice middleware swaps a body over 1 MiB for an empty one, so its JSON parser reports EOF at
+  // the first byte instead of answering 413.
+  const emptiedBody = (input: { content: string; message?: string; statusCode?: number }) =>
+    MessageV2.fromError(
+      new APICallError({
+        message: input.message ?? "Invalid JSON: EOF while parsing a value at line 1 column 0",
+        url: "https://api.teai.io/v1/chat/completions",
+        requestBodyValues: { messages: [{ role: "user", content: input.content }] },
+        statusCode: input.statusCode ?? 400,
+        responseHeaders: { "content-type": "application/json" },
+        isRetryable: false,
+      }),
+      { providerID },
+    )
+
+  test("detects a large request the server read as empty as context overflow", () => {
+    expect(SessionV1.ContextOverflowError.isInstance(emptiedBody({ content: "a".repeat(1024 * 1024) }))).toBe(true)
+    // Bytes count, not characters: 400k Japanese characters are 1.2 MB on the wire.
+    expect(SessionV1.ContextOverflowError.isInstance(emptiedBody({ content: "あ".repeat(400_000) }))).toBe(true)
+  })
+
+  test("keeps other JSON errors and small requests as API errors", () => {
+    const large = "a".repeat(1024 * 1024)
+    const results = [
+      emptiedBody({ content: "hello" }),
+      emptiedBody({ content: large, message: "Invalid JSON: EOF while parsing a string at line 1 column 900" }),
+      emptiedBody({ content: large, statusCode: 500 }),
+    ]
+    results.forEach((result) => expect(SessionV1.APIError.isInstance(result)).toBe(true))
+  })
+
   test("does not classify 429 no body as context overflow", () => {
     const result = MessageV2.fromError(
       new APICallError({

@@ -451,7 +451,7 @@ const layer = Layer.effect(
             const rawOutput = toolResultOutput(value)
             const normalized = yield* Effect.forEach(rawOutput.attachments ?? [], (attachment) =>
               attachment.mime.startsWith("image/")
-                ? image.normalize(attachment).pipe(
+                ? image.normalize(attachment, ctx.model.providerID).pipe(
                     Effect.catchIf(
                       (error) => error instanceof Image.ResizerUnavailableError,
                       () => Effect.succeed(attachment),
