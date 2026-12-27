@@ -28,6 +28,8 @@ const toolLayer = (flags: Partial<RuntimeFlags.Info> = {}) =>
 const it = testEffect(toolLayer())
 const full = (p: string) => (process.platform === "win32" ? Filesystem.normalizePath(p) : p)
 
+const slash = (p: string) => p.replaceAll("\\", "/")
+
 const ctx = {
   sessionID: SessionID.make("ses_test"),
   messageID: MessageID.make("msg_test"),
@@ -127,6 +129,84 @@ describe("tool.glob", () => {
         const err = Cause.squash(exit.cause)
         expect(err instanceof Error ? err.message : String(err)).toContain("glob path must be a directory")
       }
+    }),
+  )
+
+  // Regression: "No files found" for .github/workflows/* while grep, over the same tree, found the files.
+  it.instance("finds files in hidden directories but never git metadata", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const workflow = path.join(test.directory, ".github", "workflows", "ci.yml")
+      const readme = path.join(test.directory, "README.md")
+      yield* Effect.promise(() => Bun.write(workflow, "name: ci\n"))
+      yield* Effect.promise(() => Bun.write(readme, "hello\n"))
+      yield* Effect.promise(() => Bun.write(path.join(test.directory, ".git", "ci.yml"), "name: internal\n"))
+      const glob = yield* (yield* GlobTool).init()
+
+      const direct = yield* glob.execute({ pattern: ".github/workflows/*" }, ctx)
+      expect(direct.output.split("\n").map(full)).toEqual([full(workflow)])
+
+      // Before, only README.md came back, with nothing to say that .github had been skipped.
+      const mixed = yield* glob.execute({ pattern: "{README.md,.github/workflows/*}" }, ctx)
+      expect(mixed.output.split("\n").map(full).toSorted()).toEqual([full(workflow), full(readme)].toSorted())
+
+      const anywhere = yield* glob.execute({ pattern: "**/ci.yml" }, ctx)
+      expect(anywhere.output.split("\n").map(full)).toEqual([full(workflow)])
+
+      const internal = yield* glob.execute({ pattern: slash(path.join(test.directory, ".git", "*")) }, ctx)
+      expect(internal.metadata.count).toBe(0)
+    }),
+  )
+
+  it.instance("matches absolute patterns", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const top = path.join(test.directory, "docs", "AGENTS.md")
+      const nested = path.join(test.directory, "docs", "guide", "AGENTS.md")
+      yield* Effect.promise(() => Bun.write(top, "top\n"))
+      yield* Effect.promise(() => Bun.write(nested, "nested\n"))
+      yield* Effect.promise(() => Bun.write(path.join(test.directory, "AGENTS.md"), "outside docs\n"))
+      const glob = yield* (yield* GlobTool).init()
+      const run = (...segments: string[]) =>
+        glob
+          .execute({ pattern: slash(path.join(test.directory, ...segments)) }, ctx)
+          .pipe(Effect.map((result) => result.output.split("\n").map(full).toSorted()))
+
+      expect(yield* run("docs", "**", "AGENTS.md")).toEqual([full(top), full(nested)].toSorted())
+      // An absolute path names one place, so the same file name further down does not count.
+      expect(yield* run("docs", "{AGENTS,CLAUDE}.md")).toEqual([full(top)])
+      expect(yield* run("docs", "AGENTS.md")).toEqual([full(top)])
+      expect(yield* run("d*", "guide", "*.md")).toEqual([full(nested)])
+
+      const missing = yield* run("missing", "*.md").pipe(Effect.exit)
+      expect(Exit.isFailure(missing) && String(Cause.squash(missing.cause))).toContain(
+        `No such directory: ${path.join(test.directory, "missing")}`,
+      )
+    }),
+  )
+
+  it.instance("asks before an absolute pattern leaves the project", () =>
+    Effect.gen(function* () {
+      const outside = yield* tmpdirScoped()
+      yield* Effect.promise(() => Bun.write(path.join(outside, "notes", "a.md"), "a\n"))
+      const glob = yield* (yield* GlobTool).init()
+
+      const asked = asks()
+      const found = yield* glob.execute({ pattern: slash(path.join(outside, "notes", "*.md")) }, asked.next)
+      expect(found.metadata.count).toBe(1)
+      expect(asked.items.map((item) => item.permission)).toEqual(["glob", "external_directory"])
+      expect(asked.items[1].patterns).toEqual([slash(path.join(full(path.join(outside, "notes")), "*"))])
+
+      const denied = yield* glob
+        .execute(
+          { pattern: slash(path.join(outside, "notes", "*.md")) },
+          {
+            ...ctx,
+            ask: (req) => (req.permission === "external_directory" ? Effect.die(new Error("denied")) : Effect.void),
+          },
+        )
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(denied)).toBe(true)
     }),
   )
 })

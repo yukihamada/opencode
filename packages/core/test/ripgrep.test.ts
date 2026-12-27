@@ -55,6 +55,9 @@ describe("Ripgrep", () => {
           })
           expect(observed).toEqual(limited.map((item) => item.path))
 
+          const globbed = yield* ripgrep.glob({ cwd: tmp.path, pattern: "**/config", limit: 10 })
+          expect(globbed.map((item) => item.path)).toEqual([RelativePath.make(".sente/config")])
+
           const matches = yield* ripgrep.grep({ cwd: tmp.path, pattern: "needle", include: "config", limit: 10 })
           expect(matches.map((item) => item.entry.path)).toContain(RelativePath.make(".sente/config"))
           expect(matches.map((item) => item.entry.path)).not.toContain(RelativePath.make(".git/config"))
