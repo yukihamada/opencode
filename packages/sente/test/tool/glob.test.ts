@@ -195,7 +195,7 @@ describe("tool.glob", () => {
       const found = yield* glob.execute({ pattern: slash(path.join(outside, "notes", "*.md")) }, asked.next)
       expect(found.metadata.count).toBe(1)
       expect(asked.items.map((item) => item.permission)).toEqual(["glob", "external_directory"])
-      expect(asked.items[1].patterns).toEqual([slash(path.join(full(path.join(outside, "notes")), "*"))])
+      expect(asked.items[1].patterns).toEqual([path.join(full(path.join(outside, "notes")), "*")])
 
       const denied = yield* glob
         .execute(
