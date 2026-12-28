@@ -96,6 +96,20 @@ describe("tool.grep", () => {
     }),
   )
 
+  // openai/gpt-6.2-sol sent `regex` instead of `pattern` in 49 of 4493 calls over 14 days.
+  it.instance("accepts the pattern under the name regex, and prefers pattern when both are sent", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      yield* Effect.promise(() => Bun.write(path.join(test.directory, "a.txt"), "hello\nworld"))
+      const grep = yield* (yield* GrepTool).init()
+      const renamed = yield* grep.execute({ regex: "hel+o", path: test.directory } as never, ctx)
+      expect(renamed.metadata.matches).toBe(1)
+      expect(renamed.title).toBe("hel+o")
+      const both = yield* grep.execute({ regex: "hel+o", pattern: "absent", path: test.directory } as never, ctx)
+      expect(both.metadata.matches).toBe(0)
+    }),
+  )
+
   it.instance("no matches returns correct output", () =>
     Effect.gen(function* () {
       const test = yield* TestInstance
@@ -266,7 +280,7 @@ describe("tool.grep", () => {
     Effect.gen(function* () {
       const info = yield* GrepTool
       const grep = yield* info.init()
-      expect(grep.description).toContain('Found N matches')
+      expect(grep.description).toContain("Found N matches")
       expect(grep.description).toContain("not always installed")
       // The count is capped at the tool's 100-row limit, so the description must say so.
       expect(grep.description).toContain("stops at 100")

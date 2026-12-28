@@ -35,8 +35,8 @@ export const GlobTool = Tool.define(
             },
           })
 
-          let search = params.path ?? ins.directory
-          search = path.isAbsolute(search) ? search : path.resolve(ins.directory, search)
+          const absolute = path.isAbsolute(params.pattern) ? splitAbsolute(params.pattern) : undefined
+          const search = absolute?.directory ?? path.resolve(ins.directory, params.path ?? ".")
           const info = yield* fs.stat(search).pipe(Effect.catch(() => Effect.succeed(undefined)))
           if (info?.type === "File") {
             throw new Error(`glob path must be a directory: ${search}`)
@@ -45,9 +45,14 @@ export const GlobTool = Tool.define(
             bypass: false,
             kind: "directory",
           })
+          if (!info) throw new Error(`No such directory: ${search}`)
 
           const limit = 100
-          const files = yield* ripgrep.glob({ cwd: search, pattern: params.pattern, limit })
+          const files = yield* ripgrep.glob({
+            cwd: search,
+            pattern: absolute?.pattern ?? params.pattern,
+            limit,
+          })
           const truncated = files.length === limit
 
           const output = []
@@ -74,3 +79,19 @@ export const GlobTool = Tool.define(
     }
   }),
 )
+
+/**
+ * ripgrep matches globs relative to its working directory, so an absolute pattern never matches anything.
+ * Search from the directories named before the first wildcard, and match the rest from there.
+ */
+function splitAbsolute(pattern: string) {
+  const segments = (process.platform === "win32" ? pattern.replaceAll("\\", "/") : pattern).split("/")
+  // Stopping at .git keeps it below the search directory, where ripgrep's exclusion still applies.
+  const wildcard = segments.findIndex((segment) => segment === ".git" || /[*?[\]{}\\]/.test(segment))
+  const split = wildcard === -1 ? segments.length - 1 : Math.min(wildcard, segments.length - 1)
+  return {
+    directory: path.resolve(segments.slice(0, split).join("/") + "/"),
+    // The leading slash keeps a bare file name from matching at every depth.
+    pattern: "/" + segments.slice(split).join("/"),
+  }
+}

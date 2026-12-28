@@ -63,7 +63,6 @@ export interface GlobInput {
   readonly cwd: string
   readonly pattern: string
   readonly limit: number
-  readonly hidden?: boolean
   readonly follow?: boolean
   readonly signal?: AbortSignal
 }
@@ -183,7 +182,8 @@ const layer = Layer.effect(
           args: [
             "--no-config",
             "--files",
-            ...(input.hidden ? ["--hidden"] : []),
+            // As in grep below: skipping .github and the like would read as "no such file".
+            "--hidden",
             ...(input.follow ? ["--follow"] : []),
             `--glob=${input.pattern}`,
             "--glob=!**/.git/**",

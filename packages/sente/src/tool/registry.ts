@@ -156,7 +156,11 @@ const layer = Layer.effect(
                   directory: ctx.directory,
                   worktree: ctx.worktree,
                 }
-                const result = yield* Effect.promise(() => def.execute(args as any, pluginCtx))
+                const result = yield* Effect.promise(() =>
+                  Promise.resolve()
+                    .then(() => def.execute(args as any, pluginCtx))
+                    .catch((error) => Promise.reject(zodParams ? error : explainMissing(error, entries, args))),
+                )
                 const output = typeof result === "string" ? result : result.output
                 const metadata = typeof result === "string" ? {} : (result.metadata ?? {})
                 const attachments = typeof result === "string" ? undefined : result.attachments
@@ -378,6 +382,22 @@ function isPluginTool(value: unknown): value is ToolDefinition {
 
 function isJsonSchemaDefinition(value: unknown): value is JSONSchema7Definition {
   return typeof value === "boolean" || (typeof value === "object" && value !== null && !Array.isArray(value))
+}
+
+// JSON-Schema-shaped args are not validated here, so a plugin reports a missing one in its own words,
+// often as one sentence covering every rule. Say which declared arguments the call left out.
+// Only plain errors: permission rejections and aborts are recognised by their class upstream.
+function explainMissing(error: unknown, entries: [string, unknown][], args: unknown) {
+  if (!(error instanceof Error) || error.constructor !== Error) return error
+  const sent = typeof args === "object" && args !== null ? args : {}
+  const missing = entries.filter(([key]) => !(key in sent))
+  if (missing.length === 0) return error
+  return new Error(
+    `${error.message}\nThe call left out these declared arguments: ${missing
+      .map(([key, schema]) => `${key} ${JSON.stringify(schema)}`)
+      .join(", ")}`,
+    { cause: error },
+  )
 }
 
 function legacyJsonSchema(entries: [string, unknown][]): JSONSchema7 {
