@@ -52,6 +52,8 @@ const FILES = new Set([
   "tail",
   "sed",
   "wc",
+  "grep",
+  "awk",
   // Leave PowerShell aliases out for now. Common ones like cat/cp/mv/rm/mkdir
   // already hit the entries above, and alias normalization should happen in one
   // place later so we do not risk double-prompting.
@@ -104,6 +106,10 @@ const resolveWasm = (asset: string) => {
   return fileURLToPath(url)
 }
 
+// Words that hold a value but never name a command. They still occupy an argument position: without
+// them `grep -m 1 x /etc/hosts` reads `x` as the count and the file as the pattern.
+const VALUES = new Set(["number", "simple_expansion", "expansion", "command_substitution", "ansi_c_string"])
+
 function parts(node: Node) {
   const out: Part[] = []
   for (let i = 0; i < node.childCount; i++) {
@@ -123,7 +129,8 @@ function parts(node: Node) {
       child.type !== "word" &&
       child.type !== "string" &&
       child.type !== "raw_string" &&
-      child.type !== "concatenation"
+      child.type !== "concatenation" &&
+      !VALUES.has(child.type)
     ) {
       continue
     }
@@ -217,7 +224,13 @@ function prefix(text: string) {
 }
 
 function pathArgs(list: Part[], ps: boolean, cmd = false) {
-  if (!ps && list[0]?.text === "sed") return sedFiles(list.slice(1).map((item) => item.text))
+  const spec = ps ? undefined : SCRIPTED.get(list[0]?.text ?? "")
+  if (spec) {
+    return scriptedFiles(
+      list.slice(1).map((item) => item.text),
+      spec,
+    )
+  }
   if (!ps) {
     return list
       .slice(1)
@@ -249,37 +262,75 @@ function pathArgs(list: Part[], ps: boolean, cmd = false) {
   return out
 }
 
-// sed's script is not a path: `sed '/foo/d' file` would otherwise ask for `/foo/*`. The script is
-// the value of -e/--expression, or the first operand when no -e/-f is given. -f names a real file.
-function sedFiles(args: string[]) {
+// sed, grep and awk take a script or pattern as their first operand, which is not a path:
+// `sed '/foo/d' file` would otherwise ask for `/foo/*`. `script` options supply that text instead,
+// so every operand is then a file. `file` options name a real file holding it. `value` options
+// consume the next word. `suffix` options only take text attached to them (`sed -i.bak`).
+// Options that take a value on only some platforms are left out of `value`: skipping a word too
+// many would let an external file through, while skipping one too few only asks once more.
+type Scripted = { script: string[]; file: string[]; value: string[]; suffix: string[] }
+const SCRIPTED = new Map<string, Scripted>([
+  ["sed", { script: ["e", "expression"], file: ["f", "file"], value: ["line-length"], suffix: ["i"] }],
+  [
+    "grep",
+    {
+      script: ["e", "regexp"],
+      file: ["f", "file"],
+      value: [
+        ...["A", "B", "C", "m", "d", "D", "after-context", "before-context", "max-count", "include", "exclude"],
+        ...["exclude-dir", "binary-files", "devices", "directories", "label"],
+      ],
+      suffix: [],
+    },
+  ],
+  [
+    "awk",
+    {
+      script: ["source"],
+      file: ["f", "file"],
+      value: ["F", "v", "field-separator", "assign"],
+      suffix: [],
+    },
+  ],
+])
+
+function scriptedFiles(args: string[], spec: Scripted) {
   const files: string[] = []
-  let script = true
+  const operands: string[] = []
+  let supplied = false
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]
-    if (arg === "-e" || arg === "--expression") {
-      script = false
-      i++
+    if (arg === "--") {
+      operands.push(...args.slice(i + 1))
+      break
+    }
+    if (!arg.startsWith("-") || arg === "-") {
+      // BSD `sed -i '' script file`: the empty word is the backup suffix, not the script.
+      if (arg !== "''" && arg !== '""') operands.push(arg)
       continue
     }
-    if (arg === "-f" || arg === "--file") {
-      script = false
-      if (args[i + 1] !== undefined) files.push(args[i + 1])
-      i++
-      continue
-    }
-    if (arg.startsWith("--expression=") || /^-[a-zA-Z]*e./.test(arg)) {
-      script = false
-      continue
-    }
-    if (arg.startsWith("--file=")) {
-      script = false
-      files.push(arg.slice("--file=".length))
-      continue
-    }
-    if (arg.startsWith("-")) continue
-    files.push(arg)
+    const option = scriptedOption(arg, spec)
+    if (!option) continue
+    const value = option.value ?? args[++i]
+    if (option.kind === "value") continue
+    supplied = true
+    if (option.kind === "file" && value !== undefined) files.push(value)
   }
-  return script ? files.slice(1) : files
+  return [...files, ...(supplied ? operands : operands.slice(1))]
+}
+
+// The option in this word that takes a value, with the value when it is attached (`-fx`, `--file=x`).
+function scriptedOption(arg: string, spec: Scripted) {
+  const kind = (name: string) => (["script", "file", "value"] as const).find((item) => spec[item].includes(name))
+  if (arg.startsWith("--")) {
+    const [name, ...rest] = arg.slice(2).split("=")
+    const found = kind(name)
+    return found && { kind: found, value: rest.length ? rest.join("=") : undefined }
+  }
+  const letters = arg.slice(1)
+  const index = [...letters].findIndex((letter) => spec.suffix.includes(letter) || kind(letter))
+  const found = index === -1 ? undefined : kind(letters[index])
+  return found && { kind: found, value: letters.slice(index + 1) || undefined }
 }
 
 function preview(text: string) {
@@ -503,7 +554,7 @@ export const ShellTool = Tool.define(
 
       for (const node of commands(root)) {
         const command = parts(node)
-        const tokens = command.map((item) => item.text)
+        const tokens = command.filter((item) => !VALUES.has(item.type)).map((item) => item.text)
         const cmd = ps || shellKind === "cmd" ? tokens[0]?.toLowerCase() : tokens[0]
 
         if (cmd && (FILES.has(cmd) || (shellKind === "cmd" && CMD_FILES.has(cmd)))) {
