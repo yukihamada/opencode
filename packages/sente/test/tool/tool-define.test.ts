@@ -136,6 +136,19 @@ describe("Tool.define", () => {
     }),
   )
 
+  it.effect("a misnamed parameter is named in the error next to the accepted ones", () =>
+    Effect.gen(function* () {
+      const info = yield* Tool.define("named", Effect.succeed(makeTool("named")))
+      const tool = yield* info.init()
+      const exit = yield* tool.execute({ text: "x" } as never, makeCtx()).pipe(Effect.exit)
+      const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined
+      expect(error).toBeInstanceOf(Tool.InvalidArgumentsError)
+      expect((error as Tool.InvalidArgumentsError).message).toContain(
+        "Unknown parameters: text. This tool accepts: input",
+      )
+    }),
+  )
+
   // Regression for #28438: the wrap is the canonical "untyped → typed" boundary.
   // When the LLM emits a tool call with a payload that fails the parameter
   // schema, the wrap must surface a typed `Tool.InvalidArgumentsError` whose

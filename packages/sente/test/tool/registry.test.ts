@@ -2,7 +2,7 @@ import { afterEach, describe, expect } from "bun:test"
 import path from "path"
 import fs from "fs/promises"
 import { fileURLToPath, pathToFileURL } from "url"
-import { Effect, Layer, Result, Schema } from "effect"
+import { Cause, Effect, Exit, Layer, Result, Schema } from "effect"
 import { LayerNode } from "@sente-ai/core/effect/layer-node"
 import { ToolRegistry } from "@/tool/registry"
 import { Tool } from "@/tool/tool"
@@ -578,6 +578,55 @@ describe("tool.registry", () => {
         },
         required: ["text"],
       })
+    }),
+  )
+
+  it.instance("says which declared arguments a failing legacy custom tool call left out", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const tools = path.join(test.directory, ".sente", "tools")
+      yield* Effect.promise(() => fs.mkdir(tools, { recursive: true }))
+      yield* Effect.promise(() =>
+        Bun.write(
+          path.join(tools, "lookup.ts"),
+          [
+            "class Rejected extends Error {}",
+            "export default {",
+            "  description: 'lookup',",
+            "  args: { query: { type: 'string' }, limit: { type: 'integer', maximum: 8 } },",
+            "  execute: async ({ query, limit }) => {",
+            "    if (query === 'reject') throw new Rejected('no')",
+            "    if (!Number.isInteger(limit)) throw new Error('Expected query and limit 1-8.')",
+            "    return query",
+            "  },",
+            "}",
+            "",
+          ].join("\n"),
+        ),
+      )
+      const registry = yield* ToolRegistry.Service
+      const loaded = (yield* registry.all()).find((tool) => tool.id === "lookup")
+      if (!loaded) throw new Error("legacy custom tool was not loaded")
+      const ctx: Tool.Context = {
+        sessionID: SessionID.descending(),
+        messageID: MessageID.ascending(),
+        agent: "build",
+        abort: new AbortController().signal,
+        messages: [],
+        metadata: () => Effect.void,
+        ask: () => Effect.void,
+      }
+      const message = (args: unknown) =>
+        loaded.execute(args, ctx).pipe(
+          Effect.exit,
+          Effect.map((exit) => (Exit.isFailure(exit) ? (Cause.squash(exit.cause) as Error).message : undefined)),
+        )
+      expect(yield* message({ query: "a" })).toBe(
+        'Expected query and limit 1-8.\nThe call left out these declared arguments: limit {"type":"integer","maximum":8}',
+      )
+      expect(yield* message({ query: "a", limit: "2" })).toBe("Expected query and limit 1-8.")
+      expect(yield* message({ query: "reject" })).toBe("no")
+      expect(yield* message({ query: "a", limit: 2 })).toBeUndefined()
     }),
   )
 

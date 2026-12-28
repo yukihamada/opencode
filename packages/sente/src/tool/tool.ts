@@ -13,6 +13,10 @@ interface Metadata {
   [key: string]: any
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
 // TODO: remove this hack
 export type DynamicDescription = (agent: Agent.Info) => Effect.Effect<string>
 
@@ -61,6 +65,8 @@ export interface Def<
   description: string
   parameters: Parameters
   jsonSchema?: JSONSchema7
+  /** Names models use by mistake for a parameter, mapped to the real one. */
+  aliases?: Record<string, string>
   execute(args: Schema.Schema.Type<Parameters>, ctx: Context): Effect.Effect<ExecuteResult<M>>
   formatValidationError?(error: unknown): string
 }
@@ -119,12 +125,15 @@ function wrap<Parameters extends Schema.Decoder<unknown>, Result extends Metadat
           ...(ctx.callID ? { "tool.call_id": ctx.callID } : {}),
         }
         return Effect.gen(function* () {
-          const decoded = yield* decode(args).pipe(
+          const input = renameAliases(args, toolInfo.aliases)
+          const decoded = yield* decode(input).pipe(
             Effect.mapError(
               (error) =>
                 new InvalidArgumentsError({
                   tool: id,
-                  detail: toolInfo.formatValidationError ? toolInfo.formatValidationError(error) : String(error),
+                  detail: toolInfo.formatValidationError
+                    ? toolInfo.formatValidationError(error)
+                    : `${String(error)}${describeKeys(input, toolInfo.parameters)}`,
                 }),
             ),
           )
@@ -159,6 +168,25 @@ function wrap<Parameters extends Schema.Decoder<unknown>, Result extends Metadat
       }
       return toolInfo
     })
+}
+
+function renameAliases(args: unknown, aliases: Record<string, string> = {}) {
+  if (!isRecord(args)) return args
+  // The real name wins when both are present.
+  const renames = Object.entries(aliases).filter(([from, to]) => from in args && !(to in args))
+  if (renames.length !== 1) return args
+  const [from, to] = renames[0]
+  return Object.fromEntries(Object.entries(args).map(([key, value]) => [key === from ? to : key, value]))
+}
+
+// "Missing key" alone does not tell a model that it sent the value under another name, and models
+// repeat the same call. Name the keys it sent that do not exist, and the ones that do.
+function describeKeys(args: unknown, parameters: Schema.Decoder<unknown>) {
+  if (!isRecord(args) || !("fields" in parameters) || !isRecord(parameters.fields)) return ""
+  const known = Object.keys(parameters.fields)
+  const unknown = Object.keys(args).filter((key) => !known.includes(key))
+  if (unknown.length === 0) return ""
+  return `. Unknown parameters: ${unknown.join(", ")}. This tool accepts: ${known.join(", ")}`
 }
 
 export function define<
