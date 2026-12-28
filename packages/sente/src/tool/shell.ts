@@ -52,6 +52,8 @@ const FILES = new Set([
   "tail",
   "sed",
   "wc",
+  "grep",
+  "awk",
   // Leave PowerShell aliases out for now. Common ones like cat/cp/mv/rm/mkdir
   // already hit the entries above, and alias normalization should happen in one
   // place later so we do not risk double-prompting.
@@ -218,6 +220,8 @@ function prefix(text: string) {
 
 function pathArgs(list: Part[], ps: boolean, cmd = false) {
   if (!ps && list[0]?.text === "sed") return sedFiles(list.slice(1).map((item) => item.text))
+  if (!ps && list[0]?.text === "grep") return grepFiles(list.slice(1).map((item) => item.text))
+  if (!ps && list[0]?.text === "awk") return awkFiles(list.slice(1).map((item) => item.text))
   if (!ps) {
     return list
       .slice(1)
@@ -280,6 +284,123 @@ function sedFiles(args: string[]) {
     files.push(arg)
   }
   return script ? files.slice(1) : files
+}
+
+// grep's first operand is a pattern, not a path: `grep '/foo/' file` would otherwise ask for
+// `/foo/*`. -e/--regexp and -f/--file supply the pattern, so every non-option operand is a file.
+const GREP_VALUE_FLAGS = new Set([
+  "-A",
+  "-B",
+  "-C",
+  "-m",
+  "-d",
+  "-D",
+  "-G",
+  "--after-context",
+  "--before-context",
+  "--context",
+  "--max-count",
+  "--include",
+  "--exclude",
+  "--exclude-dir",
+  "--binary-files",
+  "--devices",
+  "--directories",
+  "--label",
+  "--color",
+])
+
+function grepFiles(args: string[]) {
+  const files: string[] = []
+  let pattern = false
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (arg === "--") {
+      files.push(...args.slice(i + 1))
+      break
+    }
+    if (arg === "-e" || arg === "--regexp") {
+      pattern = true
+      i++
+      continue
+    }
+    if (arg === "-f" || arg === "--file") {
+      pattern = true
+      if (args[i + 1] !== undefined) files.push(args[i + 1])
+      i++
+      continue
+    }
+    if (arg.startsWith("--regexp=")) {
+      pattern = true
+      continue
+    }
+    if (arg.startsWith("--file=")) {
+      pattern = true
+      files.push(arg.slice("--file=".length))
+      continue
+    }
+    if (/^-[a-zA-Z]*e./.test(arg)) {
+      pattern = true
+      continue
+    }
+    if (/^-[a-zA-Z]*f./.test(arg)) {
+      pattern = true
+      files.push(arg.slice(arg.indexOf("f") + 1))
+      continue
+    }
+    if (arg.startsWith("-") && arg !== "-") {
+      if (GREP_VALUE_FLAGS.has(arg)) i++
+      continue
+    }
+    if (!pattern) {
+      pattern = true
+      continue
+    }
+    files.push(arg)
+  }
+  return files
+}
+
+// awk's first operand is the program, not a path: `awk '/foo/{print}' file` would otherwise ask
+// for `/foo/*`. -f/--file names program files (real paths); -F/-v consume their value.
+const AWK_VALUE_FLAGS = new Set(["-F", "-v", "--field-separator", "--assign", "-l", "--load"])
+
+function awkFiles(args: string[]) {
+  const files: string[] = []
+  let program = false
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (arg === "--") {
+      files.push(...args.slice(i + 1))
+      break
+    }
+    if (arg === "-f" || arg === "--file") {
+      program = true
+      if (args[i + 1] !== undefined) files.push(args[i + 1])
+      i++
+      continue
+    }
+    if (arg.startsWith("--file=")) {
+      program = true
+      files.push(arg.slice("--file=".length))
+      continue
+    }
+    if (/^-f./.test(arg)) {
+      program = true
+      files.push(arg.slice(2))
+      continue
+    }
+    if (arg.startsWith("-") && arg !== "-") {
+      if (AWK_VALUE_FLAGS.has(arg)) i++
+      continue
+    }
+    if (!program) {
+      program = true
+      continue
+    }
+    files.push(arg)
+  }
+  return files
 }
 
 function preview(text: string) {

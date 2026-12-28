@@ -431,6 +431,34 @@ describe("tool.shell permissions", () => {
       ),
     )
 
+  // grep/awk take a pattern/program as their first operand. With them in FILES, that operand must
+  // not be read as a path (`grep '/foo/' file` asking for `/foo/*`), while a real external file
+  // operand must still prompt like cat/head/sed.
+  if (process.platform !== "win32")
+    each("does not treat grep and awk patterns as external paths", () =>
+      runIn(
+        projectRoot,
+        Effect.gen(function* () {
+          const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+          yield* run({ command: "grep '/sente-nowhere/' missing.txt" }, capture(requests))
+          yield* run({ command: "grep -n -e '/sente-a/' missing.txt" }, capture(requests))
+          yield* run({ command: "awk '/sente-b/{print}' missing.txt" }, capture(requests))
+          yield* run({ command: "awk -F: -v key=/sente-c/ '{print $1}' missing.txt" }, capture(requests))
+          expect(requests.filter((r) => r.permission === "external_directory")).toEqual([])
+          const err = new Error("stop after permission")
+          expect(yield* fail({ command: "grep -n pattern /etc/hosts" }, capture(requests, err))).toMatchObject({
+            message: err.message,
+          })
+          expect(requests.find((r) => r.permission === "external_directory")?.patterns).toContain("/etc/*")
+          const requests2: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+          expect(yield* fail({ command: "awk '{print}' /etc/hosts" }, capture(requests2, err))).toMatchObject({
+            message: err.message,
+          })
+          expect(requests2.find((r) => r.permission === "external_directory")?.patterns).toContain("/etc/*")
+        }),
+      ),
+    )
+
   each("does not ask for external_directory when cd targets a missing path", () =>
     runIn(
       projectRoot,
