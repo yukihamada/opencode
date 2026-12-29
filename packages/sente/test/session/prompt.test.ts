@@ -3078,6 +3078,664 @@ const withEnv = (name: string, value: string) =>
       }),
   )
 
+it.instance("persistent incorporates steering during review and checks the original task again", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(goalCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    const gate = yield* Deferred.make<void>()
+    yield* work(llm, "base fix")
+    yield* llm.pushMatch(
+      isReview,
+      reply().wait(deferredAsPromise(gate)).text("VERDICT: done\nREASON: stale\nNEXT: -").stop(),
+    )
+    yield* work(llm, "also cover mobile")
+    yield* review(llm, "VERDICT: continue\nREASON: missing a mobile test\nNEXT: test at 375px")
+    yield* work(llm, "tested both layouts")
+    yield* review(llm, "VERDICT: done\nREASON: mobile and desktop pass\nNEXT: -")
+    const task = yield* prompt
+      .command({ sessionID: chat.id, command: "persistent", arguments: "fix the menu", agent: "build" })
+      .pipe(Effect.forkChild)
+    yield* pollWithTimeout(llm.hits.pipe(Effect.map((hits) => reviewHits(hits).length || undefined)), "no review")
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      noReply: true,
+      agent: "build",
+      parts: [{ type: "text", text: "include mobile" }],
+    })
+    yield* Deferred.succeed(gate, void 0)
+    yield* Fiber.join(task)
+    const goal = yield* goalOf(chat.id)
+    expect(goal).toMatchObject({
+      status: "complete",
+      objective: "fix the menu",
+      rounds: 1,
+      reason: "mobile and desktop pass",
+    })
+    const hits = yield* llm.hits
+    expect(workHits(hits)).toHaveLength(3)
+    expect(bodyOf(workHits(hits)[2])).toContain("test at 375px")
+    expect(bodyOf(reviewHits(hits)[2])).toContain("include mobile")
+    expect(bodyOf(reviewHits(hits)[2])).toContain("fix the menu")
+    expect(settledNotes(yield* sessions.messages({ sessionID: chat.id }))).toHaveLength(1)
+  }),
+)
+
+it.instance("persistent sleeps without another model call, then wakes on a follow-up without spending a round", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(goalCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* work(llm, "check pending")
+    yield* review(llm, "VERDICT: continue\nREASON: pending\nNEXT: check the run")
+    yield* work(llm, "checked the log")
+    yield* review(llm, "VERDICT: done\nREASON: run passed\nNEXT: -")
+    const task = yield* prompt
+      .command({ sessionID: chat.id, command: "persistent", arguments: "--every 5m check CI", agent: "build" })
+      .pipe(Effect.forkChild)
+    const resting = yield* pollWithTimeout(
+      goalOf(chat.id).pipe(Effect.map((goal) => (goal?.persistent?.wakeAt ? goal : undefined))),
+      "never rested",
+    )
+    expect(resting.persistent?.next).toBe("check the run")
+    expect(resting.rounds).toBe(0)
+    expect(workHits(yield* llm.hits)).toHaveLength(1)
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "log is ready" }] })
+    yield* Fiber.join(task)
+    const done = yield* goalOf(chat.id)
+    expect(done?.persistent?.wakeAt).toBeUndefined()
+    expect(done?.status).toBe("complete")
+    expect(done?.rounds).toBe(0)
+    expect(workHits(yield* llm.hits)).toHaveLength(2)
+  }),
+)
+
+it.instance("persistent pause interrupts a wait and resume retains spend, round count and next step", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({
+      ...goalCfg(url, { input: 1, output: 1 }),
+      permission: { request_cost: "allow" },
+    }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned", metadata: { user_setting: true } })
+    const send = (args: string) =>
+      prompt.command({ sessionID: chat.id, command: "persistent", arguments: args, agent: "build" })
+    const cost = { input: 100_000, output: 0 }
+    yield* work(llm, "pending", cost)
+    yield* review(llm, "VERDICT: continue\nREASON: pending\nNEXT: inspect CI", cost)
+    const task = yield* send("--every 5m --budget 1 check CI").pipe(Effect.forkChild)
+    const deadline = yield* pollWithTimeout(
+      goalOf(chat.id).pipe(Effect.map((goal) => (goal?.persistent?.wakeAt ? goal.persistent.deadline : undefined))),
+      "never rested",
+    )
+    yield* send("pause")
+    yield* Fiber.await(task)
+    const paused = yield* goalOf(chat.id)
+    expect(paused?.status).toBe("paused")
+    expect(paused?.persistent?.wakeAt).toBeUndefined()
+    expect(paused?.persistent?.next).toBe("inspect CI")
+    expect(paused?.spent).toBeCloseTo(0.2)
+    yield* work(llm, "unrelated turn", cost)
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "explain CI" }] })
+    const todo = yield* Todo.Service
+    yield* todo.update({
+      sessionID: chat.id,
+      todos: [{ content: "unrelated to-do", status: "pending", priority: "low" }],
+    })
+    yield* work(llm, "passed", cost)
+    yield* review(llm, "VERDICT: done\nREASON: run passed\nNEXT: -", cost)
+    yield* send("resume")
+    const done = yield* goalOf(chat.id)
+    expect(done?.status).toBe("complete")
+    expect(done?.persistent?.deadline).toBe(deadline)
+    expect(done?.spent).toBeCloseTo(0.4)
+    expect(done?.judgeCost).toBeCloseTo(0.2)
+    expect(bodyOf(workHits(yield* llm.hits).at(-1)!)).toContain("inspect CI")
+    const resumedReview = bodyOf(reviewHits(yield* llm.hits).at(-1)!)
+    expect(resumedReview).not.toContain("explain CI")
+    expect(resumedReview).not.toContain("unrelated turn")
+    expect(resumedReview).not.toContain("unrelated to-do")
+    expect(resumedReview).toContain("passed")
+    yield* send("clear")
+    expect(yield* goalOf(chat.id)).toBeUndefined()
+    expect((yield* sessions.get(chat.id)).metadata?.user_setting).toBe(true)
+  }),
+)
+
+it.instance("persistent admits one resume when clients race for a paused task", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(goalCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    const send = (args: string) =>
+      prompt.command({ sessionID: chat.id, command: "persistent", arguments: args, agent: "build" })
+    yield* work(llm, "missing file")
+    yield* review(llm, "VERDICT: blocked\nREASON: missing file\nNEXT: read it")
+    yield* send("read the file")
+    const paused = yield* goalOf(chat.id)
+    expect(paused?.status).toBe("paused")
+    yield* work(llm, "read it")
+    yield* review(llm, "VERDICT: done\nREASON: read file\nNEXT: -")
+    yield* Effect.all([send("resume"), send("resume"), send("resume")], { concurrency: "unbounded" })
+    const final = yield* goalOf(chat.id)
+    expect(final?.id).toBe(paused?.id)
+    expect(final?.persistent?.runID).not.toBe(paused?.persistent?.runID)
+    expect(final?.status).toBe("complete")
+    expect(workHits(yield* llm.hits)).toHaveLength(2)
+    expect(reviewHits(yield* llm.hits)).toHaveLength(2)
+  }),
+)
+
+it.instance("persistent completes at the budget without an overrun warning", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => goalCfg(url, { input: 1, output: 1 }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Final review" })
+    yield* work(llm, "passed", { input: 100_000, output: 0 })
+    yield* review(llm, "VERDICT: done\nREASON: verified\nNEXT: -", { input: 100_000, output: 0 })
+    yield* prompt.command({ sessionID: chat.id, command: "persistent", arguments: "--budget 0.2 fix", agent: "build" })
+    const goal = yield* goalOf(chat.id)
+    expect(goal?.status).toBe("complete")
+    expect(goal?.spent).toBeCloseTo(0.2)
+    expect(goal?.reason).toBe("verified")
+    expect(settledNotes(yield* sessions.messages({ sessionID: chat.id }))[0]).not.toMatch(/超過|past the budget/)
+  }),
+)
+
+it.instance("persistent stops at the budget if the review still asks for work", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => goalCfg(url, { input: 1, output: 1 }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Unmet" })
+    yield* work(llm, "pending", { input: 100_000, output: 0 })
+    yield* review(llm, "VERDICT: continue\nREASON: pending\nNEXT: test", { input: 100_000, output: 0 })
+    yield* prompt.command({ sessionID: chat.id, command: "persistent", arguments: "--budget 0.2 fix", agent: "build" })
+    const goal = yield* goalOf(chat.id)
+    expect(goal?.status).toBe("paused")
+    expect(goal?.stoppedBy).toBe("budget")
+    expect(goal?.spent).toBeCloseTo(0.2)
+    expect(goal?.rounds).toBe(0)
+    expect(workHits(yield* llm.hits)).toHaveLength(1)
+    expect(reviewHits(yield* llm.hits)).toHaveLength(1)
+  }),
+)
+
+it.instance("persistent does not renew a spent allowance on resume, even via /goal", () =>
+  Effect.gen(function* () {
+    // Keep the fixture below the compaction threshold while charging $0.10 per request.
+    const { llm } = yield* useServerConfig((url) => ({
+      ...goalCfg(url, { input: 100, output: 100 }),
+      permission: { request_cost: "allow" },
+    }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    const send = (args: string, command = "persistent") =>
+      prompt.command({ sessionID: chat.id, command, arguments: args, agent: "build" })
+    const cost = { input: 1_000, output: 0 }
+    yield* work(llm, "first", cost)
+    yield* review(llm, "VERDICT: continue\nREASON: pending\nNEXT: test it", cost)
+    yield* work(llm, "second", cost)
+    yield* send("--budget 0.25 fix")
+    const paused = yield* goalOf(chat.id)
+    expect(paused?.rounds).toBe(1)
+    expect(paused?.stoppedBy).toBe("budget")
+    expect(paused?.spent).toBeCloseTo(0.3)
+    yield* send("resume")
+    yield* send("resume", "goal")
+    yield* send("replace this task")
+    expect(yield* goalOf(chat.id)).toEqual(paused)
+    expect(workHits(yield* llm.hits)).toHaveLength(2)
+    yield* work(llm, "test passed", cost)
+    yield* review(llm, "VERDICT: done\nREASON: passed\nNEXT: -", cost)
+    yield* send("resume --budget 1")
+    const done = yield* goalOf(chat.id)
+    expect(done?.status).toBe("complete")
+    expect(done?.rounds).toBe(1)
+    expect(done?.spent).toBeCloseTo(0.5)
+  }),
+)
+
+it.instance("persistent deadline interrupts an in-flight request and requires an explicit extension", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(goalCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* llm.hang
+    const send = (args: string) =>
+      prompt.command({ sessionID: chat.id, command: "persistent", arguments: args, agent: "build" })
+    yield* send("--for 1s run checks")
+    const paused = yield* goalOf(chat.id)
+    expect(paused?.status).toBe("paused")
+    expect(paused?.stoppedBy).toBe("deadline")
+    yield* send("resume")
+    expect(yield* goalOf(chat.id)).toEqual(paused)
+    expect(workHits(yield* llm.hits)).toHaveLength(1)
+    yield* work(llm, "verified")
+    yield* review(llm, "VERDICT: done\nREASON: checks passed\nNEXT: -")
+    yield* send("resume --for 1h")
+    expect((yield* goalOf(chat.id))?.status).toBe("complete")
+  }),
+)
+
+it.instance("persistent refuses to run with invalid limits, in subagents or without a reviewer", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    const child = yield* sessions.create({ title: "Child", parentID: chat.id })
+    yield* prompt.command({
+      sessionID: chat.id,
+      command: "persistent",
+      arguments: "--for 0h run checks",
+      agent: "build",
+    })
+    yield* prompt.command({ sessionID: child.id, command: "persistent", arguments: "run checks", agent: "build" })
+    expect(yield* goalOf(chat.id)).toBeUndefined()
+    expect(yield* goalOf(child.id)).toBeUndefined()
+    yield* prompt.command({ sessionID: chat.id, command: "persistent", arguments: "run checks", agent: "build" })
+    expect((yield* goalOf(chat.id))?.reason).toContain("small_model")
+    expect(yield* llm.calls).toBe(0)
+  }),
+)
+
+it.instance("persistent carries a correction into work and review even when a summary omits it", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(goalCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* work(llm, "first check", { input: 200_000, output: 20 })
+    yield* review(llm, "VERDICT: continue\nREASON: still pending\nNEXT: check later")
+    yield* work(llm, "a compressed summary with no correction")
+    yield* work(llm, "tested the smaller screen")
+    yield* review(llm, "VERDICT: done\nREASON: both sizes pass\nNEXT: -")
+    const task = yield* prompt
+      .command({
+        sessionID: chat.id,
+        command: "persistent",
+        arguments: "--every 1m test the screen",
+        agent: "build",
+      })
+      .pipe(Effect.forkChild)
+    yield* pollWithTimeout(goalOf(chat.id).pipe(Effect.map((goal) => goal?.persistent?.wakeAt)), "never rested")
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      parts: [{ type: "text", text: "include narrow size 375" }],
+    })
+    yield* Fiber.join(task)
+    const messages = yield* sessions.messages({ sessionID: chat.id })
+    expect(messages.some((m) => m.parts.some((p) => p.type === "compaction"))).toBe(true)
+    const hits = yield* llm.hits
+    expect(bodyOf(workHits(hits).at(-1)!)).toContain("include narrow size 375")
+    expect(bodyOf(reviewHits(hits).at(-1)!)).toContain("include narrow size 375")
+    expect(JSON.stringify((yield* sessions.get(chat.id)).metadata)).not.toContain("include narrow size 375")
+    expect((yield* goalOf(chat.id))?.status).toBe("complete")
+  }),
+)
+
+it.instance("persistent pauses on a dismissed question before any follow-up or review", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(goalCfg)
+    const questions = yield* Question.Service
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* llm.pushMatch(
+      isWork,
+      reply().tool("question", {
+        questions: [{ header: "Format", question: "Which format?", options: [{ label: "CSV", description: "Table" }] }],
+      }),
+    )
+    yield* work(llm, "should never run")
+    yield* review(llm, "VERDICT: done\nREASON: incorrect completion\nNEXT: -")
+    const started = yield* prompt
+      .command({ sessionID: chat.id, command: "persistent", arguments: "prepare the export", agent: "build" })
+      .pipe(Effect.forkChild)
+    const pending = yield* pollWithTimeout(
+      questions.list().pipe(Effect.map((items) => items.find((request) => request.sessionID === chat.id))),
+      "the question was never shown",
+    )
+    yield* questions.reject(pending.id)
+    yield* Fiber.join(started)
+    const goal = yield* goalOf(chat.id)
+    expect(goal).toMatchObject({ status: "paused", stoppedBy: "refused", judgeCost: 0, rounds: 0 })
+    expect(goal?.reason).toMatch(/質問|question/)
+    expect(workHits(yield* llm.hits)).toHaveLength(1)
+    expect(reviewHits(yield* llm.hits)).toHaveLength(0)
+  }),
+)
+
+it.instance("persistent refuses a cost denial without any provider or review request", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({
+      ...goalCfg(url, { input: 1, output: 1 }),
+      permission: { request_cost: "deny" },
+    }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned", metadata: { cost_limit_usd: 0.000001 } })
+    yield* prompt.command({ sessionID: chat.id, command: "persistent", arguments: "run tests", agent: "build" })
+    expect((yield* goalOf(chat.id))?.status).toBe("paused")
+    expect(yield* llm.calls).toBe(0)
+  }),
+)
+
+it.instance("persistent clears an in-flight wait without affecting another goal or earlier background work", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(goalCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const background = yield* BackgroundJob.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    const other = yield* sessions.create({ title: "Other" })
+    const earlier = yield* background.start({ type: "task", metadata: { parentSessionId: chat.id }, run: Effect.never })
+    yield* Effect.sleep("5 millis")
+    const send = (args: string) =>
+      prompt.command({ sessionID: chat.id, command: "persistent", arguments: args, agent: "build" })
+    yield* work(llm, "first check")
+    yield* review(llm, "VERDICT: continue\nREASON: pending CI\nNEXT: check CI")
+    const started = yield* send("--every 1m check CI").pipe(Effect.forkChild)
+    yield* pollWithTimeout(goalOf(chat.id).pipe(Effect.map((goal) => goal?.persistent?.wakeAt)), "never rested")
+    yield* send("replace me")
+    expect((yield* goalOf(chat.id))?.objective).toBe("check CI")
+    yield* work(llm, "other work")
+    yield* review(llm, "VERDICT: done\nREASON: verified the other job\nNEXT: -")
+    yield* prompt.command({ sessionID: other.id, command: "persistent", arguments: "other task", agent: "build" })
+    yield* send("clear")
+    yield* Fiber.await(started)
+    expect(yield* goalOf(chat.id)).toBeUndefined()
+    expect((yield* goalOf(other.id))?.status).toBe("complete")
+    expect((yield* background.get(earlier.id))?.status).toBe("running")
+    yield* background.cancel(earlier.id)
+    expect(workHits(yield* llm.hits)).toHaveLength(2)
+    expect(reviewHits(yield* llm.hits)).toHaveLength(2)
+    expect(Object.values(prompt._goalStateForTest()).every((size) => size === 0)).toBe(true)
+  }),
+)
+
+it.instance("persistent includes open todos written by the task in its review", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(goalCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* llm.pushMatch(
+      isWork,
+      reply().tool("todowrite", {
+        todos: [
+          { content: "check the build", status: "pending", priority: "medium" },
+          { content: "inspect logs", status: "completed", priority: "low" },
+        ],
+      }),
+    )
+    yield* work(llm, "still pending")
+    yield* review(llm, "VERDICT: blocked\nREASON: needs access\nNEXT: request access")
+    yield* prompt.command({ sessionID: chat.id, command: "persistent", arguments: "check the build", agent: "build" })
+    const input = bodyOf(reviewHits(yield* llm.hits)[0])
+    expect(input).toContain("- [pending] check the build")
+    expect(input).not.toContain("- [completed] inspect logs")
+  }),
+)
+
+it.instance("persistent excludes earlier background work but counts a reused task and its children", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(goalCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const background = yield* BackgroundJob.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    const earlier = yield* sessions.create({ title: "Other work", parentID: chat.id })
+    const reused = yield* sessions.create({ title: "Reused task", parentID: chat.id })
+    const gate = yield* Deferred.make<void>()
+    yield* spend(earlier.id, 0.07)
+    yield* spend(reused.id, 0.05)
+    yield* background.start({
+      id: earlier.id,
+      type: "task",
+      metadata: { parentSessionId: chat.id, sessionId: earlier.id, background: true },
+      run: Effect.never,
+    })
+    yield* Effect.sleep("5 millis")
+    yield* llm.pushMatch(isWork, reply().wait(deferredAsPromise(gate)).text("tests pass").stop())
+    yield* review(llm, "VERDICT: done\nREASON: tests pass\nNEXT: -")
+    const task = yield* prompt
+      .command({ sessionID: chat.id, command: "persistent", arguments: "--budget 0.1 check CI", agent: "build" })
+      .pipe(Effect.forkChild)
+    yield* pollWithTimeout(llm.hits.pipe(Effect.map((hits) => workHits(hits).length || undefined)), "no work")
+    yield* spend(earlier.id, 0.2)
+    yield* spend((yield* sessions.create({ title: "Other child", parentID: earlier.id })).id, 0.3)
+    yield* background.start({
+      id: reused.id,
+      type: "task",
+      metadata: { parentSessionId: chat.id, sessionId: reused.id },
+      run: Effect.succeed("done"),
+    })
+    yield* background.wait({ id: reused.id })
+    yield* spend(reused.id, 0.02)
+    yield* spend((yield* sessions.create({ title: "Owned child", parentID: reused.id })).id, 0.03)
+    yield* Deferred.succeed(gate, void 0)
+    yield* Fiber.join(task)
+    const goal = yield* goalOf(chat.id)
+    expect(goal?.spent).toBeCloseTo(0.05, 5)
+    expect(goal?.status).toBe("complete")
+    expect((yield* background.get(earlier.id))?.status).toBe("running")
+    expect(reviewHits(yield* llm.hits)).toHaveLength(1)
+    yield* background.cancel(earlier.id)
+  }),
+)
+
+it.instance("persistent bills only new work after explicitly taking over a previously busy task_id", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({
+      ...goalCfg(url, { input: 100, output: 0 }),
+      permission: { request_cost: "allow", task: "allow" },
+    }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const background = yield* BackgroundJob.Service
+    const chat = yield* sessions.create({
+      title: "Pinned",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    const child = yield* sessions.create({ title: "Busy task", parentID: chat.id, agent: "general" })
+    yield* background.start({
+      id: child.id,
+      type: "task",
+      metadata: { parentSessionId: chat.id, sessionId: child.id, background: true },
+      run: Effect.never,
+    })
+    const gate = yield* Deferred.make<void>()
+    yield* llm.pushMatch(
+      isWork,
+      reply()
+        .wait(deferredAsPromise(gate))
+        .tool("task", { task_id: child.id, subagent_type: "general", description: "test", prompt: "test again" })
+        .usage({ input: 0, output: 0 }),
+    )
+    yield* llm.pushMatch(isWork, reply().text("done in child").usage({ input: 2000, output: 0 }).stop())
+    yield* work(llm, "done in root")
+    yield* review(llm, "VERDICT: done\nREASON: must not be asked\nNEXT: -")
+    const task = yield* prompt
+      .command({ sessionID: chat.id, command: "persistent", arguments: "--budget 0.1 check CI", agent: "build" })
+      .pipe(Effect.forkChild)
+    yield* pollWithTimeout(llm.hits.pipe(Effect.map((hits) => workHits(hits).length || undefined)), "no work")
+    yield* spend(child.id, 0.4)
+    yield* background.cancel(child.id)
+    yield* Effect.sleep("5 millis")
+    yield* Deferred.succeed(gate, void 0)
+    yield* Fiber.join(task)
+    const goal = yield* goalOf(chat.id)
+    expect(goal?.spent).toBeCloseTo(0.2, 5)
+    expect(goal).toMatchObject({ status: "paused", stoppedBy: "budget" })
+    expect(workHits(yield* llm.hits)).toHaveLength(2)
+    expect(reviewHits(yield* llm.hits)).toHaveLength(0)
+  }),
+)
+
+it.instance("persistent checks the final work cost before waiting on an owned job", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({
+      ...goalCfg(url, { input: 100, output: 100 }),
+      permission: { request_cost: "allow" },
+    }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const background = yield* BackgroundJob.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    const gate = yield* Deferred.make<void>()
+    const startJob = () => background.start({ type: "task", metadata: { parentSessionId: chat.id }, run: Effect.never })
+    const earlier = yield* startJob()
+    yield* Effect.sleep("5 millis")
+    yield* llm.pushMatch(
+      isWork,
+      reply().wait(deferredAsPromise(gate)).text("checking").usage({ input: 1_000, output: 0 }).stop(),
+    )
+    const task = yield* prompt
+      .command({ sessionID: chat.id, command: "persistent", arguments: "--budget 0.05 check CI", agent: "build" })
+      .pipe(Effect.forkChild)
+    yield* pollWithTimeout(llm.hits.pipe(Effect.map((hits) => workHits(hits).length || undefined)), "no work")
+    const owned = yield* startJob()
+    yield* Deferred.succeed(gate, void 0)
+    yield* Fiber.join(task)
+    const goal = yield* goalOf(chat.id)
+    expect(goal).toMatchObject({ status: "paused", stoppedBy: "budget", rounds: 0 })
+    expect(goal?.spent).toBeCloseTo(0.1)
+    expect(goal?.waitingSince).toBeUndefined()
+    expect((yield* background.get(owned.id))?.status).not.toBe("running")
+    expect((yield* background.get(earlier.id))?.status).toBe("running")
+    expect(reviewHits(yield* llm.hits)).toHaveLength(0)
+    yield* background.cancel(earlier.id)
+  }),
+)
+
+it.instance("persistent cancels owned background work when the absolute deadline expires", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(goalCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const background = yield* BackgroundJob.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    const gate = yield* Deferred.make<void>()
+    yield* llm.pushMatch(isWork, reply().wait(deferredAsPromise(gate)).text("started a background check").stop())
+    const task = yield* prompt
+      .command({
+        sessionID: chat.id,
+        command: "persistent",
+        arguments: "--for 2s check this run",
+        agent: "build",
+      })
+      .pipe(Effect.forkChild)
+    yield* pollWithTimeout(llm.hits.pipe(Effect.map((hits) => workHits(hits).length || undefined)), "no work")
+    const job = yield* background.start({ type: "task", metadata: { parentSessionId: chat.id }, run: Effect.never })
+    yield* Deferred.succeed(gate, void 0)
+    yield* Fiber.join(task)
+    expect((yield* goalOf(chat.id))?.waitingSince).toBeNumber()
+    yield* pollWithTimeout(
+      background.get(job.id).pipe(Effect.map((job) => (job?.status !== "running" ? true : undefined))),
+      "job still running",
+    )
+    expect(yield* goalOf(chat.id)).toMatchObject({ status: "paused", stoppedBy: "deadline", rounds: 0 })
+    expect(reviewHits(yield* llm.hits)).toHaveLength(0)
+  }),
+)
+
+it.instance("persistent never advertises a check that cannot start before the deadline", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(goalCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    const gate = yield* Deferred.make<void>()
+    yield* work(llm, "still pending")
+    yield* llm.pushMatch(
+      isReview,
+      reply().wait(deferredAsPromise(gate)).text("VERDICT: continue\nREASON: pending\nNEXT: check result").stop(),
+    )
+    const task = yield* prompt
+      .command({
+        sessionID: chat.id,
+        command: "persistent",
+        arguments: "--for 11s --every 10s report CI",
+        agent: "build",
+      })
+      .pipe(Effect.forkChild)
+    yield* pollWithTimeout(llm.hits.pipe(Effect.map((hits) => reviewHits(hits).length || undefined)), "no review")
+    yield* Effect.sleep("1100 millis")
+    yield* Deferred.succeed(gate, void 0)
+    yield* awaitWithTimeout(Fiber.join(task), "incorrectly waited past the last possible check")
+    const goal = yield* goalOf(chat.id)
+    expect(goal).toMatchObject({ status: "paused", stoppedBy: "deadline", rounds: 0 })
+    expect(goal?.persistent?.next).toBe("check result")
+    expect(goal?.persistent?.wakeAt).toBeUndefined()
+    expect(goal?.reason).toContain("--for")
+  }),
+)
+
+it.instance("persistent ignores a delayed review from an earlier run of the same task", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(goalCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    const gate = yield* Deferred.make<void>()
+    yield* work(llm, "old response")
+    yield* llm.pushMatch(
+      isReview,
+      reply().wait(deferredAsPromise(gate)).text("VERDICT: done\nREASON: old result\nNEXT: -").stop(),
+    )
+    const task = yield* prompt
+      .command({
+        sessionID: chat.id,
+        command: "persistent",
+        arguments: "run checks",
+        agent: "build",
+      })
+      .pipe(Effect.forkChild)
+    yield* pollWithTimeout(llm.hits.pipe(Effect.map((hits) => reviewHits(hits).length || undefined)), "no review")
+    const previous = yield* goalOf(chat.id)
+    if (!previous?.persistent) throw new Error("missing task")
+    const active = {
+      ...previous,
+      persistent: { ...previous.persistent, runID: MessageID.ascending(), next: "new work" },
+    }
+    yield* sessions.setMetadata({ sessionID: chat.id, metadata: SessionGoal.withGoal(undefined, active) })
+    yield* Deferred.succeed(gate, void 0)
+    yield* Fiber.join(task)
+    expect(yield* goalOf(chat.id)).toEqual(active)
+    expect(settledNotes(yield* sessions.messages({ sessionID: chat.id }))).toHaveLength(0)
+    yield* prompt.command({ sessionID: chat.id, command: "persistent", arguments: "clear", agent: "build" })
+  }),
+)
+
+it.instance("persistent replaces stale advice when the latest review blocks", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(goalCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* work(llm, "first step")
+    yield* review(llm, "VERDICT: continue\nREASON: needs preparation\nNEXT: prepare local inventory")
+    yield* work(llm, "inventory prepared")
+    yield* review(llm, "VERDICT: blocked\nREASON: decision needed\nNEXT: confirm target")
+    yield* prompt.command({ sessionID: chat.id, command: "persistent", arguments: "inspect status", agent: "build" })
+    expect((yield* goalOf(chat.id))?.persistent?.next).toBe("confirm target")
+    yield* work(llm, "awaiting a decision")
+    yield* review(llm, "VERDICT: blocked\nREASON: decision needed\nNEXT: -")
+    yield* prompt.command({ sessionID: chat.id, command: "persistent", arguments: "resume", agent: "build" })
+    expect((yield* goalOf(chat.id))?.persistent?.next).toBeUndefined()
+  }),
+)
+
 it.instance("goal stops when the reviewer says it is done and leaves a visible note", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(goalCfg)

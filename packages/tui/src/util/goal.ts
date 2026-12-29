@@ -1,4 +1,5 @@
 import type { Language } from "../context/language"
+import { PersistentCommand } from "@sente-ai/core/session/persistent"
 
 // The server keeps a session's /goal in `metadata.goal` (packages/sente/src/session/goal.ts).
 // The TUI only reads it, for the label under the prompt, `/goal` and the end notice.
@@ -19,6 +20,8 @@ export type GoalInfo = {
   budget: number
   spent: number
   judgeCost: number
+  persistent?: PersistentCommand.State
+  waitingSince?: number
   /** A standing caveat, e.g. that a $0 model makes the budget moot. */
   note?: string
 }
@@ -32,6 +35,7 @@ export function readGoal(metadata: Record<string, unknown> | undefined): GoalInf
   const goal = raw as Partial<GoalInfo>
   if (typeof goal.id !== "string" || typeof goal.objective !== "string") return undefined
   if (goal.status !== "active" && goal.status !== "complete" && goal.status !== "paused") return undefined
+  const persistent = PersistentCommand.read(goal.persistent)
   return {
     id: goal.id,
     objective: goal.objective,
@@ -42,6 +46,8 @@ export function readGoal(metadata: Record<string, unknown> | undefined): GoalInf
     budget: num(goal.budget, 3),
     spent: num(goal.spent, 0),
     judgeCost: num(goal.judgeCost, 0),
+    ...(persistent ? { persistent } : {}),
+    ...(typeof goal.waitingSince === "number" ? { waitingSince: goal.waitingSince } : {}),
     ...(typeof goal.note === "string" ? { note: goal.note } : {}),
   }
 }
@@ -53,7 +59,7 @@ export function showsGoalLocally(input: string, command: { description?: string 
   return hasGoal || !command || command.description === BUILTIN_GOAL_DESCRIPTION
 }
 
-const money = (value: number) =>
+export const money = (value: number) =>
   `$${value >= 1 || value === 0 ? value.toFixed(2) : value.toFixed(4).replace(/(\.\d\d\d*?)0+$/, "$1")}`
 
 export function costLine(goal: GoalInfo, language: Language) {
@@ -62,9 +68,17 @@ export function costLine(goal: GoalInfo, language: Language) {
     : `cost ${money(goal.spent)} of ${money(goal.budget)} (reviews ${money(goal.judgeCost)})`
 }
 
+export function persistentStatus(goal: GoalInfo | undefined, language: Language) {
+  if (!goal?.persistent) return ""
+  if (goal.status === "complete") return language === "ja" ? "完了" : "Complete"
+  if (goal.status === "paused") return language === "ja" ? "一時停止中" : "Paused"
+  if (goal.persistent.wakeAt || goal.waitingSince) return language === "ja" ? "待機中" : "Waiting"
+  return language === "ja" ? "作業中" : "Running"
+}
+
 /// 入力欄の下に出す短い表示。進行中だけ出す。
 export function goalLabel(goal: GoalInfo | undefined, language: Language) {
-  if (goal?.status !== "active") return
+  if (goal?.status !== "active" || goal.persistent) return
   const rounds = `${goal.rounds}/${goal.maxRounds}`
   return language === "ja"
     ? `ゴール ${rounds} · ${money(goal.spent)}/${money(goal.budget)}`
@@ -101,6 +115,6 @@ export function goalSettledNotice(previous: GoalInfo | undefined, next: GoalInfo
         : "Goal paused"
   return {
     variant: next.status === "complete" ? ("success" as const) : ("warning" as const),
-    message: `${head}: ${next.reason ?? next.objective}\n${costLine(next, language)}`,
+    message: `${next.persistent ? "∞ Persistent · " : ""}${head}: ${next.reason ?? next.objective}\n${costLine(next, language)}`,
   }
 }

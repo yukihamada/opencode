@@ -12,6 +12,7 @@ import { useDialog } from "../../ui/dialog"
 import { useTuiConfig } from "../../config"
 import { SENTE_BASE_MODE, useBindings, useCommandShortcut } from "../../keymap"
 import { terminalLocale } from "../../util/locale"
+import { persistentStatus, readGoal } from "../../util/goal"
 
 export function homeLabels(locale = terminalLocale()) {
   return locale.startsWith("ja")
@@ -79,6 +80,9 @@ export function RecentWork(props: { prompt?: PromptRef; maxWidth: number }) {
     if (sync.data.permission[id]?.length) return labels.permission
     if (sync.data.question[id]?.length) return labels.question
     const value = sync.data.session_status[id]?.type
+    const goal = readGoal(sessions().find((session) => session.id === id)?.metadata)
+    if (goal?.persistent && value !== "retry")
+      return persistentStatus(goal, terminalLocale().startsWith("ja") ? "ja" : "en")
     if (value === "busy") return labels.busy
     if (value === "retry") return labels.retrying
     // Idle or missing status is not evidence of a completed task.
@@ -88,6 +92,12 @@ export function RecentWork(props: { prompt?: PromptRef; maxWidth: number }) {
     if (sync.data.permission[id]?.length) return { icon: "△", color: theme.warning }
     if (sync.data.question[id]?.length) return { icon: "?", color: theme.info }
     const value = sync.data.session_status[id]?.type
+    const goal = readGoal(sessions().find((session) => session.id === id)?.metadata)
+    if (goal?.persistent && value !== "retry")
+      return {
+        icon: "∞",
+        color: goal.status === "paused" ? theme.warning : goal.status === "complete" ? theme.success : theme.primary,
+      }
     if (value === "busy") return { icon: "▶", color: theme.success }
     if (value === "retry") return { icon: "↻", color: theme.warning }
     return undefined

@@ -84,9 +84,15 @@ Options:
       --goal               keep working until a reviewer agrees this condition is met (same as
                            /goal); stops at --goal-budget, --goal-max-rounds, a repeated gap or a
                            blocker; exits 8 if unmet                                        [string]
+      --persistent         work on this task until verified, blocked or limited. Uses --goal-budget
+                           and --goal-max-rounds. Exits 8 if unmet                          [string]
+      --persistent-resume  resume a paused task in --session without resetting usage       [boolean]
+      --persistent-status  inspect a Persistent task in --session without starting a turn  [boolean]
+      --persistent-for     time limit for Persistent mode, e.g. 30m or 2h (max 24h)         [string]
+      --persistent-every   rest between Persistent checks, e.g. 5m (minimum 10s)            [string]
       --goal-budget        USD the goal may spend, turns and reviews together, even with --auto
                            (default 3, or SENTE_GOAL_BUDGET_USD)                            [number]
-      --goal-max-rounds    most automatic continuations for --goal (default 20, or
+      --goal-max-rounds    most automatic continuations for --goal or --persistent (default 20, or
                            SENTE_GOAL_MAX_ROUNDS)                                           [number]
   -c, --continue           continue the last session                                       [boolean]
   -s, --session            session id to continue                                           [string]

@@ -89,6 +89,7 @@ import { usePromptMove } from "./move"
 import { readLocalAttachment } from "./local-attachment"
 import { useLocation } from "../../context/location"
 import { PromptRecovery } from "./recovery"
+import { usePersistent } from "./persistent"
 import { ModelPresets } from "../model-presets"
 import { modelBrowseText } from "../../util/model-browse"
 
@@ -295,11 +296,24 @@ export function Prompt(props: PromptProps) {
   })
 
   const goal = createMemo(() => (props.sessionID ? readGoal(sync.session.get(props.sessionID)?.metadata) : undefined))
+  const persistent = usePersistent({
+    session: () => props.sessionID,
+    goal,
+    busy: () => status().type !== "idle",
+    disabled: () => props.disabled || props.visible === false,
+    looping: () => Boolean(props.sessionID && loop?.list(props.sessionID).some((item) => item.state === "active")),
+    edit: (input) => {
+      if (ref.current.input || ref.current.parts.length) return false
+      ref.set({ input, parts: [] })
+      return true
+    },
+  })
   // Tell the user when the goal loop ends, met or stopped, with the reviewer's reason.
   createEffect(
     on(goal, (next, previous) => {
       const notice = goalSettledNotice(previous, next, language.current())
-      if (notice) toast.show({ ...notice, duration: 10000 })
+      if (notice && !(next?.persistent && next.status === "complete"))
+        toast.show({ ...notice, duration: next?.persistent ? 3500 : 10000 })
     }),
   )
   // /btw spend since local midnight across the project, from the server: it
@@ -1776,6 +1790,19 @@ export function Prompt(props: PromptProps) {
 
   function handleLoopCommand(loop: NonNullable<ReturnType<typeof useOptionalLoop>>, command: Loop.Command, agent: string) {
     const t = loop.text()
+    if (
+      (command.type === "start" && /^\/persistent(?:\s|$)/.test(command.prompt)) ||
+      ((command.type === "start" || command.type === "resume") && goal()?.persistent && goal()?.status === "active")
+    ) {
+      toast.show({
+        variant: "warning",
+        message: language.text(
+          "継続中の定期確認には /persistent --every を使ってください。",
+          "Use /persistent --every for scheduled checks.",
+        ),
+      })
+      return false
+    }
     if (command.type === "list") {
       dialog.replace(() => <DialogLoop />)
       return true
@@ -2020,6 +2047,13 @@ export function Prompt(props: PromptProps) {
         return [{ start: extmark.start, end: extmark.end, text: part.text }]
       }),
     )
+    const prepared = prompt.mode === "shell" ? inputText : persistent.prepare(inputText)
+    if (typeof prepared === "boolean") {
+      if (!prepared) return false
+      history.append(prompt)
+      ref.reset()
+      return true
+    }
     let sessionID = props.sessionID
     let finishMoveProgress = false
     if (sessionID == null) {
@@ -2067,21 +2101,32 @@ export function Prompt(props: PromptProps) {
         : []
 
     move.startSubmit()
+    const persist = prompt.mode === "normal" && prepared.startsWith("/persistent ")
+    if (persist) persistent.disarm()
+    const tracking = persist || (goal()?.persistent && goal()?.status === "active")
+    const messageID = loop?.list(sessionID).length
+      ? loop.humanMessageID(sessionID)
+      : tracking
+        ? Loop.nextMessageID(sync.data.message[sessionID]?.at(-1)?.id, Date.now())
+        : undefined
     void deliverPrompt(
       sdk.client,
       {
         sessionID,
         prompt,
-        text: inputText,
+        text: prepared,
         agent: agent.name,
         model: selectedModel,
         variant,
         commands: sync.data.command.map((command) => command.name),
         editorParts,
         // ループのある会話では、入力欄からの依頼を本人の依頼として見分けられるよう ID を付けて送る。
-        messageID: loop?.list(sessionID).length ? loop.humanMessageID(sessionID) : undefined,
+        messageID,
       },
       stash,
+      (session, id) =>
+        sync.data.message[session]?.some((message) => message.role === "user" && message.id === id) ||
+        readGoal(sync.session.get(session)?.metadata)?.persistent?.runID === id,
     ).then((result) => {
       if (result.sent) {
         if (result.editorSent && editorContext() === editorSelection) editor.markSelectionSent()
@@ -2295,6 +2340,9 @@ export function Prompt(props: PromptProps) {
       const example = shell()[store.placeholder % shell().length]
       return `Run a command… "${example}"`
     }
+    if (persistent.armed()) return language.text("完了条件と確認方法を入力…", "Describe the task and how to verify it…")
+    if (goal()?.persistent && goal()?.status === "active")
+      return language.text("追加指示を入力 · /persistent で状況確認", "Steer the task · /persistent for details")
     if (!list().length) return undefined
     return `Ask anything… "${list()[store.placeholder % list().length]}"`
   })
@@ -2355,6 +2403,9 @@ export function Prompt(props: PromptProps) {
             flexGrow={1}
             width="100%"
           >
+            <Show when={store.mode === "normal"}>
+              <persistent.Status />
+            </Show>
             <textarea
               width="100%"
               placeholder={placeholderText()}
@@ -2517,11 +2568,12 @@ export function Prompt(props: PromptProps) {
                   )}
                 </Show>
               </box>
-              <Show when={hasRightContent()}>
-                <box flexDirection="row" gap={1} alignItems="center">
-                  {props.right}
-                </box>
-              </Show>
+              <box flexDirection="row" gap={1} alignItems="center">
+                <Show when={store.mode === "normal"}>
+                  <persistent.Launcher />
+                </Show>
+                <Show when={hasRightContent()}>{props.right}</Show>
+              </box>
             </box>
           </box>
         </box>
@@ -2553,6 +2605,11 @@ export function Prompt(props: PromptProps) {
         </box>
         <box width="100%" flexDirection="row" justifyContent="space-between">
           <Switch>
+            <Match when={goal()?.persistent?.wakeAt && goal()?.status === "active"}>
+              <text fg={theme.textMuted} wrapMode="none" truncate marginRight={1}>
+                {dimensions().width >= 72 ? language.text(" 追加指示ですぐ再開", " Send to wake") : ""}
+              </text>
+            </Match>
             <Match when={status().type !== "idle"}>
               <box
                 flexDirection="row"

@@ -6,8 +6,11 @@ import type { SessionV1 } from "@sente-ai/core/v1/session"
 import { ProviderV2 } from "@sente-ai/core/provider"
 import { ModelV2 } from "@sente-ai/core/model"
 import { MessageTable, SessionTable } from "@sente-ai/core/session/sql"
+import { PersistentCommand } from "@sente-ai/core/session/persistent"
+import { EffectFlock } from "@sente-ai/core/util/effect-flock"
+import { NamedError } from "@sente-ai/core/util/error"
 import { LLMEvent, Usage } from "@sente-ai/llm"
-import { Cause, Effect, Exit, Option, Scope } from "effect"
+import { Cause, Effect, Exit, Latch, Option, Scope } from "effect"
 import * as Stream from "effect/Stream"
 import { eq, sql } from "drizzle-orm"
 import type { Agent } from "../agent/agent"
@@ -15,6 +18,7 @@ import type { Config } from "@/config/config"
 import { Provider } from "@/provider/provider"
 import { ProviderQuota } from "@/provider/quota"
 import { SessionGoal } from "./goal"
+import { Persistent } from "./persistent"
 import { SessionEscalation } from "./escalation"
 import type { LLM } from "./llm"
 import { MessageID, PartID, SessionID } from "./schema"
@@ -68,7 +72,7 @@ export type Deps = {
   /** Whether the session's loop is running right now. */
   isBusy: (sessionID: SessionID) => Effect.Effect<boolean>
   /** Stops the session's running loop (and its background jobs). */
-  cancelRun: (sessionID: SessionID) => Effect.Effect<void>
+  cancelRun: (sessionID: SessionID, since?: number) => Effect.Effect<void>
   prompt: (input: PromptCall) => Effect.Effect<SessionV1.WithParts, Image.Error>
   currentModel: (sessionID: SessionID) => Effect.Effect<ModelRef>
   lastAssistant: (sessionID: SessionID) => Effect.Effect<SessionV1.WithParts>
@@ -112,6 +116,7 @@ export function readReview<E, R>(
 
 export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
   const sessions = deps.sessions
+  const flock = yield* EffectFlock.Service
   /*
    * In-memory state of this runner. All of it is per runner (no module state) and all of it
    * is empty again once a goal has ended and its runs have finished:
@@ -146,6 +151,10 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
   const runGoal = new Map<string, string>()
   const rootOfRun = new Map<string, { root: string; goal?: string; settled?: boolean }>()
   const spendWritten = new Map<string, number>()
+  // A paced check sleeps inside the existing run. Incoming messages wake it
+  // after admission, even if they arrive before the wait actually begins.
+  const resting = new Map<string, Latch.Latch>()
+  const wake = (id: SessionID) => resting.get(id)?.open ?? Effect.void
 
   /** Sizes of the in-memory state, for tests that check nothing is left behind. */
   const snapshot = () => ({
@@ -159,26 +168,51 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
   })
 
   const lang = () => ProviderQuota.language()
+  const runKey = (goal: SessionGoal.State) => goal.persistent?.runID ?? goal.id
   const readGoal = (sessionID: SessionID) =>
     sessions.get(sessionID).pipe(
       Effect.map((info) => SessionGoal.read(info.metadata)),
       Effect.orElseSucceed(() => undefined),
     )
 
-  // Recorded cost of a session and every session below it (task subagents, background
-  // subagents, theirs in turn), from the message rows alone: no parts are loaded.
-  const tree = (sessionID: SessionID) =>
-    sql`WITH RECURSIVE tree(id) AS (
-          SELECT ${sessionID}
-          UNION ALL SELECT ${SessionTable.id} FROM ${SessionTable} JOIN tree ON ${SessionTable.parent_id} = tree.id
-        )`
-  const treeCost = Effect.fn("SessionGoalRunner.treeCost")(function* (sessionID: SessionID) {
+  // The normal case only needs message rows. At the initial snapshot no
+  // pre-existing task has been claimed by this request yet.
+  const tree = (sessionID: SessionID, excluded?: string[], since = Number.MAX_SAFE_INTEGER) =>
+    excluded?.length
+      ? Persistent.scopedTree(sessionID, excluded, since)
+      : sql`WITH RECURSIVE tree(id, since) AS (
+            SELECT ${sessionID}, 0
+            UNION ALL SELECT ${SessionTable.id}, 0 FROM ${SessionTable} JOIN tree ON ${SessionTable.parent_id} = tree.id
+          )`
+
+  // Snapshot only jobs already running below this root. Idle sessions
+  // reused via task_id are still part of the measured cost delta.
+  const otherTasks = Effect.fn("SessionGoalRunner.otherTasks")(function* (sessionID: SessionID) {
+    const ids = (yield* deps.background.list())
+      .filter((job) => job.type === "task" && job.status === "running")
+      .map((job) => job.metadata?.sessionId ?? job.id)
+      .filter((id): id is string => typeof id === "string" && id !== sessionID)
+    if (!ids.length) return undefined
+    const rows = yield* deps.db
+      .all<{ id: string }>(
+        sql`${tree(sessionID)}
+            SELECT id FROM tree WHERE id IN (SELECT value FROM json_each(${JSON.stringify(ids)}))`,
+      )
+      .pipe(Effect.orDie)
+    return rows.length ? rows.map((row) => row.id) : undefined
+  })
+
+  const treeCost = Effect.fn("SessionGoalRunner.treeCost")(function* (
+    sessionID: SessionID,
+    excluded?: string[],
+    since?: number,
+  ) {
     const rows = yield* deps.db
       .all<{ cost: number | null }>(
-        sql`${tree(sessionID)}
+        sql`${tree(sessionID, excluded, since)}
             SELECT COALESCE(SUM(json_extract(${MessageTable.data}, '$.cost')), 0) AS cost
-            FROM ${MessageTable}
-            WHERE ${MessageTable.session_id} IN (SELECT id FROM tree)
+            FROM ${MessageTable} JOIN tree ON ${MessageTable.session_id} = tree.id
+            WHERE ${MessageTable.time_created} >= tree.since
               AND json_extract(${MessageTable.data}, '$.role') = 'assistant'
               AND COALESCE(json_extract(${MessageTable.data}, '$.agent'), '') NOT IN (${sql.join(
                 [...SessionEscalation.AUXILIARY_AGENTS].map((name) => sql`${name}`),
@@ -189,14 +223,17 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
     return Number(rows[0]?.cost ?? 0)
   })
 
-  // Every session below `sessionID` (not itself).
   // Sessions below `sessionID` created at or after `since` (the goal's start).
-  const descendants = Effect.fn("SessionGoalRunner.descendants")(function* (sessionID: SessionID, since: number) {
+  const descendants = Effect.fn("SessionGoalRunner.descendants")(function* (
+    sessionID: SessionID,
+    since: number,
+    excluded?: string[],
+  ) {
     const rows = yield* deps.db
       .all<{ id: string }>(
-        sql`${tree(sessionID)}
+        sql`${tree(sessionID, excluded, since)}
             SELECT tree.id AS id FROM tree JOIN ${SessionTable} ON ${SessionTable.id} = tree.id
-            WHERE tree.id != ${sessionID} AND ${SessionTable.time_created} >= ${since}`,
+            WHERE tree.id != ${sessionID} AND (${SessionTable.time_created} >= ${since} OR tree.since > 0)`,
       )
       .pipe(Effect.orDie)
     return rows.map((row) => SessionID.make(row.id))
@@ -212,8 +249,8 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
     keep: ReadonlySet<string>,
   ) {
     const since = SessionGoal.startedAt(goal)
-    stoppedRoots.set(root, { goal: goal.id, since })
-    const below = yield* descendants(root, since)
+    stoppedRoots.set(root, { goal: runKey(goal), since })
+    const below = yield* descendants(root, since, goal.persistent?.otherTasks)
     const ids = new Set<string>([root, ...below])
     yield* Effect.forEach(
       below.filter((id) => !keep.has(id)),
@@ -248,22 +285,28 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
 
   // USD the goal has used: turn cost of the session tree since the goal started, plus reviews.
   const spentOf = Effect.fn("SessionGoalRunner.spentOf")(function* (sessionID: SessionID, goal: SessionGoal.State) {
-    return Math.max(0, (yield* treeCost(sessionID)) - goal.baseCost) + goal.judgeCost
+    const cost = yield* treeCost(sessionID, goal.persistent?.otherTasks, SessionGoal.startedAt(goal))
+    return Math.max(0, cost - goal.baseCost) + goal.judgeCost
   })
 
-  // Write the goal only if it is still the one the caller decided on and still active. A
-  // `/goal clear` or a new goal that landed meanwhile wins instead of being overwritten.
-  const replace = Effect.fn("SessionGoalRunner.replace")(function* (
+  // The session metadata semaphore is process-local. Compare and publish
+  // together under a short per-session lock, including across CLI processes.
+  // Never hold it while prompting, waiting for tools or cancelling a run.
+  const writeGoal = (
     sessionID: SessionID,
-    expected: SessionGoal.State,
-    next: SessionGoal.State,
-  ) {
-    const info = yield* sessions.get(sessionID).pipe(Effect.orDie)
-    const current = SessionGoal.read(info.metadata)
-    if (current?.id !== expected.id || current.status !== "active") return false
-    yield* sessions.setMetadata({ sessionID, metadata: SessionGoal.withGoal(info.metadata, next) })
-    return true
-  })
+    expected: SessionGoal.State | undefined,
+    next: SessionGoal.State | undefined,
+  ) =>
+    Effect.gen(function* () {
+      const info = yield* sessions.get(sessionID)
+      const current = SessionGoal.read(info.metadata)
+      if (current?.status !== expected?.status || (expected && !SessionGoal.sameRun(current, expected))) return false
+      yield* sessions.setMetadata({ sessionID, metadata: SessionGoal.withGoal(info.metadata, next) })
+      return true
+    }).pipe(flock.withLock(`session-goal:${sessionID}`), Effect.orDie)
+
+  const replace = (sessionID: SessionID, expected: SessionGoal.State, next: SessionGoal.State) =>
+    expected.status === "active" ? writeGoal(sessionID, expected, next) : Effect.succeed(false)
 
   // The visible line a settled goal leaves on the last assistant message. The model never
   // sees it again (toModelMessages drops it).
@@ -287,25 +330,42 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
   // written yet and must be the same goal.
   const settle = Effect.fn("SessionGoalRunner.settle")(function* (
     sessionID: SessionID,
-    end: { status: "paused" | "complete"; reason: string; note?: boolean; budget?: boolean },
+    end: {
+      status: "paused" | "complete"
+      reason: string
+      note?: boolean
+      budget?: boolean
+      deadline?: boolean
+      refused?: boolean
+    },
     latest?: SessionGoal.State,
   ) {
     const goal = yield* readGoal(sessionID)
-    if (goal?.status !== "active") return
-    if (latest && latest.id !== goal.id) return
+    if (goal?.status !== "active" || (latest && !SessionGoal.sameRun(goal, latest))) return false
     const base = latest ?? goal
     const { waitingSince: _, stoppedBy: __, ...rest } = base
     const now = Date.now()
     const next: SessionGoal.State = {
       ...rest,
       ...(end.budget ? { stoppedBy: "budget" as const } : {}),
+      ...(end.deadline ? { stoppedBy: "deadline" as const } : {}),
+      ...(end.refused ? { stoppedBy: "refused" as const } : {}),
+      ...(base.persistent
+        ? {
+            persistent: {
+              ...base.persistent,
+              wakeAt: undefined,
+              next: end.status === "complete" || end.refused ? undefined : base.persistent.next,
+            },
+          }
+        : {}),
       endedAt: now,
       status: end.status,
       reason: end.reason,
       spent: yield* spentOf(sessionID, base),
       updatedAt: Date.now(),
     }
-    if (!(yield* replace(sessionID, goal, next))) return
+    if (!(yield* replace(sessionID, goal, next))) return false
     spendWritten.delete(sessionID)
     liveGoals.delete(sessionID)
     // The pending-line marker belongs to the goal that just ended; never let it stop a later run.
@@ -314,6 +374,30 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
       yield* note(sessionID, next)
     }
     yield* Effect.logInfo("goal settled", { "session.id": sessionID, status: end.status, reason: end.reason })
+    return true
+  })
+
+  // The deadline also covers an in-flight provider request, a permission
+  // prompt, a slow tool, an interval wait and the final review. Scope the
+  // timer to this run so it cannot abort a later, unrelated conversation.
+  const timed = Effect.fn("SessionGoalRunner.timed")(function* (
+    sessionID: SessionID,
+    work: Effect.Effect<SessionV1.WithParts>,
+  ) {
+    if (!liveGoals.has(sessionID)) return yield* work
+    const goal = yield* readGoal(sessionID)
+    if (!goal?.persistent || goal.status !== "active") return yield* work
+    const remaining = goal.persistent.deadline - Date.now()
+    const result =
+      remaining > 0 ? yield* work.pipe(Effect.timeoutOption(remaining)) : Option.none<SessionV1.WithParts>()
+    if (Option.isSome(result)) return result.value
+    const latest = yield* readGoal(sessionID)
+    if (latest?.status === "active" && SessionGoal.sameRun(latest, goal)) {
+      const reason = Persistent.deadlineReason(lang(), latest.persistent)
+      if (yield* settle(sessionID, { status: "paused", reason, deadline: true }, latest))
+        yield* stopTree(sessionID, latest, new Set([sessionID]))
+    }
+    return yield* deps.lastAssistant(sessionID)
   })
 
   // The reviewer: the hidden `goal` agent's own model when configured, else the small model.
@@ -353,7 +437,14 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
     const ag = yield* deps.agents.get("goal")
     const mdl = yield* judgeModel(input.user.model.providerID)
     if (!ag || !mdl) return { verdict: undefined, cost: 0, missing: true }
-    const work = SessionGoal.transcript(input.messages, input.goal, yield* deps.todo.get(input.sessionID))
+    const todos = input.goal.persistent ? [] : yield* deps.todo.get(input.sessionID)
+    const transcript = SessionGoal.transcript(input.messages, input.goal, todos)
+    const missing = input.goal.persistent
+      ? (yield* Persistent.steering(deps.db, input.sessionID, input.goal.id))
+          .filter((part) => !transcript.includes(part.text))
+          .map((part) => `[earlier user message] ${part.text}`)
+      : []
+    const work = [...missing, transcript].join("\n\n")
     const ask = (retry: boolean) =>
       readReview(
         deps.llm.stream({
@@ -392,6 +483,7 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
         Effect.map((read) => ({
           verdict: read.error ? undefined : SessionGoal.parseVerdict(read.text),
           cost: read.cost,
+          failed: Boolean(read.error),
         })),
       )
     // Two requests at most: a clear first answer is used; an unusable one is asked again; an
@@ -399,6 +491,11 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
     // second ambiguous answer counts as no verdict.
     const first = yield* ask(false)
     if (first.verdict && !first.verdict.ambiguous) return { ...first, missing: false }
+    if (
+      input.goal.persistent &&
+      (first.failed || PersistentCommand.budgetDelta(input.goal.spent + first.cost, input.goal.budget) >= 0)
+    )
+      return { verdict: undefined, cost: first.cost, missing: false }
     const reasked = first.verdict?.ambiguous === true
     const second = yield* ask(reasked)
     const verdict = second.verdict && !second.verdict.ambiguous ? second.verdict : undefined
@@ -406,19 +503,25 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
   })
 
   // Background jobs (background subagents, shells) started from this session that still run.
-  const backgroundRunning = Effect.fn("SessionGoalRunner.backgroundRunning")(function* (sessionID: SessionID) {
+  const backgroundRunning = Effect.fn("SessionGoalRunner.backgroundRunning")(function* (
+    sessionID: SessionID,
+    since = 0,
+  ) {
     const jobs = yield* deps.background.list()
     return jobs.some(
       (job) =>
         job.status === "running" &&
+        job.started_at >= since &&
         (job.metadata?.parentSessionId === sessionID || job.metadata?.sessionId === sessionID),
     )
   })
 
-  const restartReason = () =>
-    lang() === "ja"
-      ? "Sente の終了・再起動で停止しました。/goal resume で再開できます。"
-      : "Stopped when Sente exited or restarted. /goal resume continues it."
+  const restartReason = (goal: SessionGoal.State) => {
+    const command = goal.persistent ? "/persistent resume" : "/goal resume"
+    return lang() === "ja"
+      ? `Sente の終了・再起動で停止しました。${command} で再開できます。`
+      : `Stopped when Sente exited or restarted. ${command} continues it.`
+  }
 
   /**
    * At the start of a run. A goal an exited or restarted process left active is stopped,
@@ -429,6 +532,15 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
       const root = yield* findRoot(session.parentID)
       if (!root) return
       const goal = SessionGoal.read(root.metadata)
+      if (goal?.persistent?.otherTasks?.length) {
+        const excluded = goal.persistent.otherTasks
+        const owned = yield* deps.db
+          .all<{
+            id: string
+          }>(sql`${tree(root.id, excluded, SessionGoal.startedAt(goal))} SELECT id FROM tree WHERE id = ${session.id}`)
+          .pipe(Effect.orDie)
+        if (!owned.length) return
+      }
       // The goal this run works for: the root's active goal; else the goal of the root run that
       // launched it; else, for a run that starts only now (a background subagent launched
       // before the root's run ended), the root's goal if this session was created while that
@@ -438,7 +550,7 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
         session.time.created >= SessionGoal.startedAt(goal) &&
         session.time.created <= (goal.endedAt ?? goal.updatedAt)
       const inherited =
-        goal?.status === "active" ? goal.id : (runGoal.get(root.id) ?? (createdDuring ? goal.id : undefined))
+        goal?.status === "active" ? runKey(goal) : (runGoal.get(root.id) ?? (createdDuring ? runKey(goal) : undefined))
       if (!inherited && liveGoals.size === 0 && stoppedRoots.size === 0) return
       rootOfRun.set(session.id, { root: root.id, goal: inherited })
       if (goal?.status === "active") liveGoals.add(root.id)
@@ -457,10 +569,12 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
       if (stopped) yield* note(session.id, stopped)
     }
     const goal = SessionGoal.read(session.metadata)
-    if (goal && SessionGoal.orphaned(goal)) yield* settle(session.id, { status: "paused", reason: restartReason() })
+    if (Persistent.ownedElsewhere(goal)) throw new NamedError.Unknown({ message: Persistent.ownerNotice(lang()) })
+    if (goal && SessionGoal.orphaned(goal))
+      yield* settle(session.id, { status: "paused", reason: restartReason(goal) }, goal)
     else if (goal?.status === "active") {
       liveGoals.add(session.id)
-      runGoal.set(session.id, goal.id)
+      runGoal.set(session.id, runKey(goal))
     }
   })
 
@@ -492,7 +606,10 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
    * rules allow (request_cost: allow, --auto), and in subagent sessions below the goal, so a
    * long turn or a delegated task cannot run past it. Returns true to stop the loop.
    */
-  const beforeStep = Effect.fn("SessionGoalRunner.beforeStep")(function* (session: Session.Info) {
+  const beforeStep = Effect.fn("SessionGoalRunner.beforeStep")(function* (
+    session: Session.Info,
+    refusal?: "permission" | "question",
+  ) {
     if (budgetStopped.delete(session.id)) {
       // A subagent below stopped this goal at its budget; the line goes here, between steps.
       const goal = yield* readGoal(session.id)
@@ -509,7 +626,7 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
     if (!liveGoals.has(rootID)) {
       if (!run?.goal || run.settled) return false
       const recorded = yield* readGoal(SessionID.make(rootID))
-      if (recorded?.id === run.goal && recorded.status !== "active" && recorded.stoppedBy === "budget") return true
+      if (recorded && runKey(recorded) === run.goal && recorded.status !== "active" && recorded.stoppedBy) return true
       // A goal that ended another way, or was replaced, never turns into a budget stop: no need
       // to read it again on later steps of this run.
       if (recorded?.status !== "active") run.settled = true
@@ -521,6 +638,9 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
       liveGoals.delete(rootID)
       return false
     }
+    const started = session.parentID ? run?.goal : runGoal.get(rootID)
+    if (refusal && !goal.persistent) return false
+    if (goal.persistent && started && started !== runKey(goal)) return true
     // A step means the root is awake again: it is no longer waiting on background work.
     const awake =
       goal.waitingSince !== undefined && !session.parentID
@@ -531,12 +651,14 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
         : goal
     const spent = yield* spentOf(root, awake)
     const current = { ...awake, spent }
-    if (SessionGoal.overBudget(current)) {
-      const reason = SessionGoal.budgetReason(current)
+    const limit = refusal ? Persistent.refusalReason(refusal, lang()) : Persistent.limit(current, lang())
+    if (limit || SessionGoal.overBudget(current)) {
+      const reason = limit ?? SessionGoal.budgetReason(current)
+      const stop = refusal ? { refused: true } : SessionGoal.overBudget(current) ? { budget: true } : { deadline: true }
       if (session.parentID) {
         // The root writes its closing line between its own steps; an idle root gets it now.
         const busy = yield* deps.isBusy(root)
-        yield* settle(root, { status: "paused", reason, note: !busy, budget: true }, current)
+        if (!(yield* settle(root, { status: "paused", reason, note: !busy, ...stop }, current))) return true
         if (busy) budgetStopped.add(rootID)
         const keep = new Set<string>([session.id])
         for (let at: Session.Info | undefined = session; at?.parentID; ) {
@@ -545,8 +667,8 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
         }
         yield* stopTree(root, current, keep)
       } else {
-        yield* settle(root, { status: "paused", reason, budget: true }, current)
-        yield* stopTree(root, current, new Set([rootID]))
+        if (yield* settle(root, { status: "paused", reason, ...stop }, current))
+          yield* stopTree(root, current, new Set([rootID]))
       }
       return true
     }
@@ -585,49 +707,73 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
     const interjection =
       language === "ja" ? "利用者の入力があったため一時停止しました。" : "Paused because the user sent a message."
     // The user typed while the goal ran and this turn answered them: they took over.
-    if (SessionGoal.interjected(input.messages.find((message) => message.info.id === input.lastUser.id)?.parts ?? [])) {
+    if (
+      !goal.persistent &&
+      SessionGoal.interjected(input.messages.find((message) => message.info.id === input.lastUser.id)?.parts ?? [])
+    ) {
       yield* settle(sessionID, { status: "paused", reason: interjection })
+      return "break" as const
+    }
+    // A final model response can spend the remaining allowance. Account for
+    // it before entering a wait, even if no further step or review runs.
+    const { waitingSince, ...rest } = goal
+    const current = { ...rest, spent: yield* spentOf(sessionID, goal) }
+    if (SessionGoal.overBudget(current)) {
+      const stopped = yield* settle(
+        sessionID,
+        { status: "paused", reason: SessionGoal.budgetReason(current, language), budget: true },
+        current,
+      )
+      if (stopped) yield* stopTree(sessionID, current, new Set([String(sessionID)]))
       return "break" as const
     }
     // A turn that only started background work does not count as a round. The job's result
     // wakes the session; if it never comes, the goal stops after the wait limit.
-    if (yield* backgroundRunning(sessionID)) {
-      const since = goal.waitingSince ?? Date.now()
-      const limit = SessionGoal.waitLimit()
+    if (yield* backgroundRunning(sessionID, goal.persistent ? SessionGoal.startedAt(goal) : 0)) {
+      const since = waitingSince ?? Date.now()
+      const limit = Math.min(SessionGoal.waitLimit(), goal.persistent ? goal.persistent.deadline - since : Infinity)
       const waitReason =
         language === "ja"
           ? `バックグラウンド作業の結果を${Math.round(limit / 60_000)}分待っても届かなかったため停止しました。`
           : `Stopped: background work did not report within ${Math.round(limit / 60_000)} minutes.`
+      const stopWaiting = (current: SessionGoal.State) =>
+        Effect.gen(function* () {
+          const deadline = Boolean(current.persistent && Date.now() >= current.persistent.deadline)
+          const stopped = yield* settle(
+            sessionID,
+            {
+              status: "paused",
+              reason: deadline ? Persistent.deadlineReason(language, current.persistent) : waitReason,
+              deadline,
+            },
+            current,
+          )
+          if (stopped && current.persistent) {
+            yield* stopTree(sessionID, current, new Set([sessionID]))
+            releaseStopped(sessionID)
+          }
+        })
       if (Date.now() - since >= limit) {
-        yield* settle(sessionID, { status: "paused", reason: waitReason })
+        yield* stopWaiting(current)
         return "break" as const
       }
-      if (goal.waitingSince === undefined) {
-        const waiting = { ...goal, waitingSince: since }
+      if (waitingSince === undefined) {
+        const waiting = { ...current, waitingSince: since }
         if (yield* replace(sessionID, goal, waiting))
           yield* Effect.sleep(`${limit} millis`).pipe(
             Effect.andThen(
               Effect.gen(function* () {
                 const now = yield* readGoal(sessionID)
-                if (now?.id === waiting.id && now.status === "active" && now.waitingSince === since)
-                  yield* settle(sessionID, { status: "paused", reason: waitReason })
+                if (now?.status === "active" && SessionGoal.sameRun(now, waiting) && now.waitingSince === since)
+                  yield* stopWaiting(now)
               }),
             ),
             Effect.ignore,
             Effect.forkIn(deps.scope),
           )
+      } else if (goal.spent !== current.spent) {
+        yield* replace(sessionID, goal, { ...current, waitingSince })
       }
-      return "break" as const
-    }
-    const { waitingSince: _, ...rest } = goal
-    const current = { ...rest, spent: yield* spentOf(sessionID, goal) }
-    if (SessionGoal.overBudget(current)) {
-      yield* settle(
-        sessionID,
-        { status: "paused", reason: SessionGoal.budgetReason(current, language), budget: true },
-        current,
-      )
-      yield* stopTree(sessionID, current, new Set([String(sessionID)]))
       return "break" as const
     }
     const judged = yield* judge({ goal: current, sessionID, user: input.lastUser, messages: input.messages })
@@ -635,7 +781,7 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
       yield* settle(sessionID, { status: "paused", reason: yield* noJudgeModel(language) }, current)
       return "break" as const
     }
-    const reviewed = {
+    const charged = {
       ...current,
       judgeCost: current.judgeCost + judged.cost,
       spent: current.spent + judged.cost,
@@ -647,12 +793,28 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
       .findMessage(sessionID, (message) => message.info.role === "user")
       .pipe(Effect.orElseSucceed(() => Option.none<SessionV1.WithParts>()))
     const newer = Option.isSome(newest) && newest.value.info.id !== input.lastUser.id ? newest.value : undefined
-    if (latest?.id !== goal.id || latest.status !== "active") return newer ? ("continue" as const) : ("break" as const)
+    if (latest?.status !== "active" || !SessionGoal.sameRun(latest, goal))
+      return newer ? ("continue" as const) : ("break" as const)
     if (newer) {
-      if (SessionGoal.interjected(newer.parts))
-        yield* settle(sessionID, { status: "paused", reason: interjection }, reviewed)
-      else yield* replace(sessionID, goal, reviewed)
+      if (!goal.persistent && SessionGoal.interjected(newer.parts))
+        yield* settle(sessionID, { status: "paused", reason: interjection }, charged)
+      else yield* replace(sessionID, goal, charged)
       return "continue" as const
+    }
+    const next = judged.verdict?.next
+    const reviewed = charged.persistent
+      ? { ...charged, persistent: { ...charged.persistent, next: next && next !== "-" ? next : undefined } }
+      : charged
+    if (reviewed.persistent && SessionGoal.overBudget(reviewed) && judged.verdict?.verdict !== "done") {
+      if (
+        yield* settle(
+          sessionID,
+          { status: "paused", reason: SessionGoal.budgetReason(reviewed, language), budget: true },
+          reviewed,
+        )
+      )
+        yield* stopTree(sessionID, reviewed, new Set([sessionID]))
+      return "break" as const
     }
     const decision = SessionGoal.decide(reviewed, judged.verdict, Date.now(), language)
     yield* Effect.logInfo("goal review", {
@@ -664,11 +826,46 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
     if (decision.type !== "continue") {
       // Met, but the review that said so pushed spend past the budget: say so in the line.
       const reason =
-        decision.type === "complete" && SessionGoal.overBudget(reviewed)
+        decision.type === "complete" && PersistentCommand.budgetDelta(reviewed.spent, reviewed.budget) > 0
           ? `${decision.reason} ${SessionGoal.judgeOverrunNote(reviewed, language)}`
           : decision.reason
       yield* settle(sessionID, { status: decision.type === "complete" ? "complete" : "paused", reason }, reviewed)
       return "break" as const
+    }
+    const pace = decision.goal.persistent
+    if (pace?.interval) {
+      const wakeAt = Date.now() + pace.interval
+      if (wakeAt >= pace.deadline) {
+        const reason = Persistent.deadlineReason(language, pace, true)
+        yield* settle(sessionID, { status: "paused", reason, deadline: true }, reviewed)
+        return "break" as const
+      }
+      const waiting = { ...reviewed, reason: decision.reason, persistent: { ...pace, wakeAt } }
+      const latch = yield* Latch.make()
+      resting.set(sessionID, latch)
+      const outcome = yield* Effect.gen(function* () {
+        if (!(yield* replace(sessionID, goal, waiting))) return "stop"
+        const user = yield* sessions
+          .findMessage(sessionID, (message) => message.info.role === "user")
+          .pipe(Effect.orDie)
+        const changed = Option.isSome(user) && user.value.info.id !== input.lastUser.id
+        if (changed || Option.isSome(yield* latch.await.pipe(Effect.timeoutOption(Math.max(0, wakeAt - Date.now()))))) {
+          // Steering takes priority. No automatic round has been spent yet.
+          const awake = { ...waiting, persistent: { ...pace, wakeAt: undefined } }
+          return (yield* replace(sessionID, goal, awake)) ? "steered" : "stop"
+        }
+        return "elapsed"
+      }).pipe(Effect.ensuring(Effect.sync(() => resting.delete(sessionID))))
+      if (outcome === "stop") return "break" as const
+      if (outcome === "steered") return "continue" as const
+      if (Date.now() >= pace.deadline) {
+        yield* settle(
+          sessionID,
+          { status: "paused", reason: Persistent.deadlineReason(language, pace), deadline: true },
+          waiting,
+        )
+        return "break" as const
+      }
     }
     if (!(yield* replace(sessionID, goal, decision.goal))) return "break" as const
     const goalMsg: SessionV1.User = {
@@ -701,7 +898,17 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
     make: (text: string) => T,
   ) {
     if (session.parentID) return modelMsgs
-    return SessionGoal.withReminder(modelMsgs, yield* readGoal(session.id), history, make)
+    const goal = yield* readGoal(session.id)
+    if (
+      goal?.status !== "active" ||
+      !goal.persistent ||
+      !history.some((m) => m.info.role === "assistant" && m.info.summary)
+    )
+      return SessionGoal.withReminder(modelMsgs, goal, history, make)
+    const visible = new Set<string>(history.flatMap((message) => message.parts.map((part) => part.id)))
+    const recent = yield* Persistent.steering(deps.db, session.id, goal.id)
+    const missing = recent.filter((part) => !visible.has(part.id)).map((part) => part.text)
+    return SessionGoal.withReminder(modelMsgs, goal, history, make, missing)
   })
 
   /**
@@ -712,6 +919,7 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
   const afterLoop = (sessionID: SessionID, exit: Exit.Exit<unknown, unknown>) =>
     Effect.gen(function* () {
       const cancelled = userCancelled.delete(sessionID)
+      const started = runGoal.get(sessionID)
       const root = rootOfRun.get(sessionID)?.root ?? sessionID
       rootOfRun.delete(sessionID)
       if (root === sessionID) runGoal.delete(sessionID)
@@ -721,7 +929,8 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
         if (stopped) yield* note(sessionID, stopped)
       }
       const goal = yield* readGoal(sessionID)
-      if (goal?.status !== "active" || goal.waitingSince !== undefined) return
+      if (goal?.status !== "active" || goal.waitingSince !== undefined || Persistent.ownedElsewhere(goal)) return
+      if (goal.persistent && started && started !== runKey(goal)) return
       const ja = lang() === "ja"
       const reason = cancelled
         ? ja
@@ -738,7 +947,7 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
             : ja
               ? "エラーで停止しました。"
               : "Stopped after an error."
-      yield* settle(sessionID, { status: "paused", reason })
+      yield* settle(sessionID, { status: "paused", reason }, goal)
     }).pipe(Effect.catchCause((cause) => Effect.logWarning("failed to stop goal", { cause: Cause.pretty(cause) })))
 
   /**
@@ -746,13 +955,29 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
    * after the interrupted message instead of inside it.
    */
   const cancel = Effect.fn("SessionGoalRunner.cancel")(function* (sessionID: SessionID) {
+    const current = yield* readGoal(sessionID)
+    if (Persistent.ownedElsewhere(current)) {
+      yield* deps.toast(Persistent.ownerNotice(lang()), "warning")
+      return
+    }
+    const task = current?.persistent && current.status === "active" ? current : undefined
     userCancelled.add(sessionID)
-    yield* deps.cancelRun(sessionID)
-    userCancelled.delete(sessionID)
-    yield* settle(sessionID, {
-      status: "paused",
-      reason: lang() === "ja" ? "利用者が中断しました。" : "Interrupted by the user.",
-    })
+    yield* deps
+      .cancelRun(sessionID, task && SessionGoal.startedAt(task))
+      .pipe(Effect.ensuring(Effect.sync(() => userCancelled.delete(sessionID))))
+    if (task && SessionGoal.sameRun(yield* readGoal(sessionID), task)) {
+      yield* stopTree(sessionID, task, new Set([sessionID]))
+      releaseStopped(sessionID)
+    }
+    if (current?.status === "active")
+      yield* settle(
+        sessionID,
+        {
+          status: "paused",
+          reason: lang() === "ja" ? "利用者が中断しました。" : "Interrupted by the user.",
+        },
+        current,
+      )
   })
 
   // What a command returns when it starts no turn: the latest message, or an empty
@@ -783,15 +1008,24 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
    */
   const command = Effect.fn("SessionGoalRunner.command")(function* (input: CommandInput) {
     const language = lang()
-    const parsed = SessionGoal.parse(input.arguments, language)
-    const custom = Boolean((yield* deps.config.get()).command?.goal)
+    const ja = language === "ja"
+    const persistent = input.command === "persistent"
+    const parsed = persistent
+      ? PersistentCommand.parse(input.arguments, language)
+      : SessionGoal.parse(input.arguments, language)
+    const commands = (yield* deps.config.get()).command
+    const custom = Boolean(commands?.goal)
     const info = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
     const current = SessionGoal.read(info.metadata)
-    const forced = (parsed.type === "set" || parsed.type === "resume") && parsed.loop === true
+    const forced = "loop" in parsed && parsed.loop === true
+    const warn = (message: string) => deps.toast(message, "warning").pipe(Effect.andThen(currentMessage(input)))
+    const changed = () =>
+      warn(ja ? "状態が変わりました。もう一度確認してください。" : "The task changed. Check its status again.")
+    if (persistent && commands?.persistent && !current?.persistent) return undefined
     // A built-in goal already on the session (started by `sente run --goal` or `/goal --loop`)
     // is always shown, cleared and resumed here, whatever the user's own command does.
     const ownsGoal = current !== undefined && parsed.type !== "set"
-    if (!forced && !ownsGoal && !SessionGoal.useLoop(custom)) {
+    if (!persistent && !forced && !ownsGoal && !SessionGoal.useLoop(custom)) {
       if (custom && !customNoticed) {
         customNoticed = true
         yield* deps.toast(SessionGoal.customNotice(language))
@@ -804,19 +1038,39 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
       return yield* currentMessage(input)
     }
     if (parsed.type === "show") {
-      yield* deps.toast(SessionGoal.describe(current, language))
+      yield* deps.toast(
+        persistent && !current?.persistent
+          ? PersistentCommand.usage(language)
+          : SessionGoal.describe(current, language),
+      )
+      return yield* currentMessage(input)
+    }
+    if (persistent && current && !current.persistent && (parsed.type !== "set" || current.status !== "complete"))
+      return yield* warn(
+        ja
+          ? "この会話には /goal があります。/goal で確認してください。"
+          : "This session has a goal. Use /goal to inspect it.",
+      )
+    if (Persistent.ownedElsewhere(current)) return yield* warn(Persistent.ownerNotice(language))
+    if (parsed.type === "pause") {
+      if (current?.status !== "active")
+        return yield* warn(ja ? "実行中の Persistent はありません。" : "No active Persistent task.")
+      yield* cancel(input.sessionID)
       return yield* currentMessage(input)
     }
     if (parsed.type === "clear") {
       if (current) {
-        const fresh = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
-        yield* sessions.setMetadata({
-          sessionID: input.sessionID,
-          metadata: SessionGoal.withGoal(fresh.metadata, undefined),
-        })
+        if (!(yield* writeGoal(input.sessionID, current, undefined))) return yield* changed()
         liveGoals.delete(input.sessionID)
+        spendWritten.delete(input.sessionID)
         // Clearing a running goal also stops the turn it is in.
-        yield* deps.cancelRun(input.sessionID)
+        if (current.status === "active") {
+          yield* deps.cancelRun(input.sessionID, current.persistent ? SessionGoal.startedAt(current) : undefined)
+          if (current.persistent) {
+            yield* stopTree(input.sessionID, current, new Set([input.sessionID]))
+            releaseStopped(input.sessionID)
+          }
+        }
       }
       yield* deps.toast(
         current
@@ -827,6 +1081,18 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
       )
       return yield* currentMessage(input)
     }
+    if (parsed.type === "set" && current?.persistent && current.status !== "complete")
+      return yield* warn(
+        ja
+          ? "継続中の依頼があります。修正はそのまま入力し、入れ替えるには /persistent clear を使ってください。"
+          : "A task is open. Send feedback as a message, or use /persistent clear before replacing it.",
+      )
+    if ((persistent || (parsed.type === "resume" && current?.persistent)) && (yield* deps.isBusy(input.sessionID)))
+      return yield* warn(
+        ja
+          ? "会話が実行中です。今の処理が終わってから開始してください。"
+          : "This session is busy. Start after the current turn finishes.",
+      )
     // The run loop never drives a subagent's goal, so one set there would stay "running".
     if (info.parentID) {
       yield* deps.toast(
@@ -846,52 +1112,51 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
     }
 
     const model = input.model ? Provider.parseModel(input.model) : yield* deps.currentModel(input.sessionID)
-    const baseCost = yield* treeCost(input.sessionID)
-    // A $0 model never adds spend: say that only the round limit will stop the goal.
+    const mode = persistent || (parsed.type === "resume" && current?.persistent !== undefined)
+    const excluded = mode ? yield* otherTasks(input.sessionID) : undefined
+    const baseCost = yield* treeCost(input.sessionID, excluded)
     const priced = yield* deps.provider.getModel(model.providerID, model.modelID).pipe(Effect.option)
     const free =
       Option.isSome(priced) && priced.value.cost.input === 0 && priced.value.cost.output === 0
-        ? SessionGoal.freeModelNote(language)
+        ? mode
+          ? Persistent.freeModelNote(language)
+          : SessionGoal.freeModelNote(language)
         : undefined
-    const fresh: SessionGoal.State =
-      parsed.type === "resume" && current
-        ? (() => {
-            const { waitingSince: _, reason: __, note: ___, ...rest } = current
-            return {
-              ...rest,
-              status: "active" as const,
-              rounds: 0,
-              repeats: 0,
-              startedAt: Date.now(),
-              baseCost,
-              judgeCost: 0,
-              spent: 0,
-              owner: SessionGoal.ownerNow(),
-              updatedAt: Date.now(),
-              ...(free ? { note: free } : {}),
-            }
-          })()
-        : {
-            ...SessionGoal.create({
-              objective: parsed.type === "set" ? parsed.objective : "",
-              budget: parsed.type === "set" ? parsed.budget : undefined,
-              maxRounds: parsed.type === "set" ? parsed.maxRounds : undefined,
-              baseCost,
-            }),
-            ...(free ? { note: free } : {}),
+    const initial = (() => {
+      if (parsed.type === "set")
+        return persistent ? Persistent.start(parsed, baseCost) : SessionGoal.create({ ...parsed, baseCost })
+      if (!current) return undefined
+      return current.persistent ? Persistent.resume(current, parsed, baseCost) : SessionGoal.restart(current, baseCost)
+    })()
+    if (!initial) return yield* currentMessage(input)
+    const fresh = {
+      ...initial,
+      ...(free ? { note: free } : {}),
+      ...(initial.persistent
+        ? {
+            persistent: {
+              ...initial.persistent,
+              runID: input.messageID ?? MessageID.ascending(),
+              ...(excluded ? { otherTasks: excluded } : {}),
+            },
           }
+        : {}),
+    }
+    const limit = Persistent.limit(fresh, language, Date.now(), parsed.type === "resume")
+    if (limit) return yield* warn(limit)
     // No small model for the reviewer: keep the goal (so /goal shows why) but do not start.
     const blocked = (yield* judgeModel(model.providerID)) ? undefined : yield* noJudgeModel(language)
     // A noReply prompt starts no loop; an active goal would sit there "running".
+    const resume = mode ? "/persistent resume" : "/goal resume"
     const waiting =
       input.noReply === true
         ? language === "ja"
-          ? "まだ開始していません。/goal resume で開始します。"
-          : "Not started yet. /goal resume starts it."
+          ? `まだ開始していません。${resume} で開始します。`
+          : `Not started yet. ${resume} starts it.`
         : undefined
     const stopped = blocked ?? waiting
     const goal: SessionGoal.State = stopped ? { ...fresh, status: "paused", reason: stopped } : fresh
-    yield* sessions.setMetadata({ sessionID: input.sessionID, metadata: SessionGoal.withGoal(info.metadata, goal) })
+    if (!(yield* writeGoal(input.sessionID, current, goal))) return yield* changed()
     // A new goal starts clean: no budget stop or pending line from an earlier one applies.
     budgetStopped.delete(input.sessionID)
     stoppedRoots.delete(input.sessionID)
@@ -900,27 +1165,50 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
       yield* deps.toast(blocked, "warning")
       return yield* currentMessage(input)
     }
-    if (free) yield* deps.toast(free, "warning")
+    if (free && !mode) yield* deps.toast(free, "warning")
     const parts =
       parsed.type === "resume"
         ? [
             {
               type: "text" as const,
-              text: language === "ja" ? `ゴールを再開: ${goal.objective}` : `Goal resumed: ${goal.objective}`,
+              text: mode
+                ? `∞ Persistent · ${ja ? "再開" : "Resumed"} · ${goal.objective}`
+                : language === "ja"
+                  ? `ゴールを再開: ${goal.objective}`
+                  : `Goal resumed: ${goal.objective}`,
               metadata: { source: SessionGoal.METADATA_KEY, goalID: goal.id },
             },
             ...SessionGoal.kickoff(goal, language).slice(1),
           ]
         : SessionGoal.kickoff(goal, language)
-    const result = yield* deps.prompt({
-      sessionID: input.sessionID,
-      messageID: input.messageID,
-      model,
-      agent: input.agent,
-      variant: input.variant,
-      noReply: input.noReply,
-      parts: [...parts, ...(input.parts ?? [])],
-    })
+    const result = yield* deps
+      .prompt({
+        sessionID: input.sessionID,
+        messageID: goal.persistent?.runID ? MessageID.make(goal.persistent.runID) : input.messageID,
+        model,
+        agent: input.agent,
+        variant: input.variant,
+        noReply: input.noReply,
+        parts: [...parts, ...(input.parts ?? [])],
+      })
+      .pipe(
+        Effect.onError((cause) =>
+          Effect.gen(function* () {
+            // Losing a client connection can interrupt the command even though
+            // the session has admitted the message and is still running. Its
+            // afterLoop hook owns that transition, including the latest costs.
+            if (!mode || (yield* deps.isBusy(input.sessionID))) return
+            const active = yield* readGoal(input.sessionID)
+            if (active?.status !== "active" || !SessionGoal.sameRun(active, goal)) return
+            const reason = Cause.hasInterruptsOnly(cause)
+              ? restartReason(active)
+              : ja
+                ? "依頼を開始できませんでした。"
+                : "Could not start the task."
+            yield* settle(input.sessionID, { status: "paused", reason }, active)
+          }),
+        ),
+      )
     yield* deps.executed(input, result.info.id)
     return result
   })
@@ -937,11 +1225,17 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
     for (const row of rows) {
       const goal = SessionGoal.read(row.metadata ?? undefined)
       if (!goal || !SessionGoal.orphaned(goal)) continue
+      if (goal.persistent) {
+        // Recompute recorded work costs missed by the throttled live label
+        // and guard against a concurrent clear, replacement or explicit resume.
+        yield* settle(SessionID.make(row.id), { status: "paused", reason: restartReason(goal), note: false }, goal)
+        continue
+      }
       const { waitingSince: _, ...rest } = goal
       const metadata = SessionGoal.withGoal(row.metadata ?? undefined, {
         ...rest,
         status: "paused",
-        reason: restartReason(),
+        reason: restartReason(goal),
         updatedAt: Date.now(),
       })
       yield* sessions
@@ -959,5 +1253,16 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
     Effect.forkIn(deps.scope),
   )
 
-  return { onStart, beforeStep, afterTurn, modelMessages, afterLoop, cancel, command, snapshotForTest: snapshot }
+  return {
+    onStart,
+    beforeStep,
+    afterTurn,
+    modelMessages,
+    afterLoop,
+    cancel,
+    command,
+    timed,
+    wake,
+    snapshotForTest: snapshot,
+  }
 })

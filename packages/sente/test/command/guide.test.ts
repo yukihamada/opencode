@@ -21,6 +21,8 @@ describe("guide command", () => {
     expect(template).toContain('<guide lang="ja">\n# Sente かんたんガイド')
     expect(template).toContain('<guide lang="en">\n# Sente quick guide')
     expect(template).toContain("/mode 節約|標準|たっぷり")
+    expect(template).toContain("/persistent --for 30m --budget 1 依頼内容")
+    expect(template).toContain("/persistent --for 30m --budget 1 task")
     expect(template).toContain("te resume")
     expect(template).toContain("$ARGUMENTS")
   })

@@ -20,3 +20,9 @@
 - 止まった作業の続き: `te resume`
 - 動作の確認: `te doctor`
 - お問い合わせ・バグ報告: https://teai.io/contact
+
+## 5. Persistent で完了まで続ける
+- `/persistent 失敗中のテストを直し、再実行して結果を示して`。`/persistent` だけなら次の依頼に使います。途中の修正はそのまま入力できます。
+- `/persistent status` で次の作業や費用を確認し、`/persistent pause` で一時停止、`/persistent resume` で続きから再開します。終了後にアプリを開き直したときも再開は手動です。
+- 既定の上限は24時間・推定3米ドル・自動継続20回。判定にも料金がかかる場合があります。`/persistent --for 30m --budget 1 依頼内容` で変更できます。承認のルールは変わりません。
+- `/persistent --every 5m ビルド結果を確認して` なら再確認まで5分待ちます。待機中はモデルを呼びません。継続には Sente を開いたままにしてください。

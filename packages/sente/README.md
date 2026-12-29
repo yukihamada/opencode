@@ -1,4 +1,6 @@
-# js
+# Sente CLI
+
+Use [Persistent mode](../../docs/sente-persistent.md) to keep working on one task with explicit limits, accept corrections and resume after a pause.
 
 To install dependencies, follow the [development setup](../../CONTRIBUTING.md#developing-opencode)
 from the repository root:

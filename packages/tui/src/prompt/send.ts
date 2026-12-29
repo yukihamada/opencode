@@ -6,6 +6,7 @@ export async function deliverPrompt(
   client: SenteClient,
   input: Parameters<typeof sendPrompt>[1],
   stash: { push: (entry: Omit<StashEntry, "timestamp">) => void },
+  admitted?: (sessionID: string, messageID: string) => boolean,
 ) {
   return sendPrompt(client, input).then(
     (result) => ({ sent: true as const, ...result }),
@@ -14,6 +15,10 @@ export async function deliverPrompt(
       // case for the stash. The prompt stays in history.
       const blocked = hookBlockReason(error)
       if (blocked !== undefined) return { sent: false as const, error, blocked }
+      // A long-lived command can lose its response on shutdown after the
+      // server confirmed admission through session and message events.
+      if (input.messageID && admitted?.(input.sessionID, input.messageID))
+        return { sent: true as const, editorSent: false }
       stash.push({ ...input.prompt, recovery: { id: crypto.randomUUID(), sessionID: input.sessionID } })
       return { sent: false as const, error, blocked }
     },
