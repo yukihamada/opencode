@@ -41,6 +41,8 @@ export type Result = "compact" | "stop" | "continue"
 
 export interface Handle {
   readonly message: SessionV1.Assistant
+  /** A refused tool can otherwise look like a recoverable step to a later model. */
+  readonly refusal?: "permission" | "question"
   readonly updateToolCall: (
     toolCallID: string,
     update: (part: SessionV1.ToolPart) => SessionV1.ToolPart,
@@ -128,6 +130,7 @@ const layer = Layer.effect(
         reasoningMap: {},
       }
       let aborted = false
+      let refusal: Handle["refusal"]
 
       const parse = (e: unknown) =>
         MessageV2.fromError(e, {
@@ -201,6 +204,13 @@ const layer = Layer.effect(
       const failToolCall = Effect.fn("SessionProcessor.failToolCall")(function* (toolCallID: string, error: unknown) {
         const match = yield* readToolCall(toolCallID)
         if (!match || match.part.state.status !== "running") return false
+        if (
+          error instanceof PermissionV1.RejectedError ||
+          error instanceof PermissionV1.DeniedError ||
+          error instanceof PermissionV1.CorrectedError
+        )
+          refusal = "permission"
+        if (error instanceof Question.RejectedError) refusal = "question"
         yield* session.updatePart({
           ...match.part,
           state: {
@@ -784,6 +794,9 @@ const layer = Layer.effect(
       return {
         get message() {
           return ctx.assistantMessage
+        },
+        get refusal() {
+          return refusal
         },
         updateToolCall,
         completeToolCall,

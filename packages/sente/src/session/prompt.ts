@@ -42,6 +42,7 @@ import { LLM } from "./llm"
 import { Shell } from "@sente-ai/core/shell"
 import { ShellID } from "@/tool/shell/id"
 import { FSUtil } from "@sente-ai/core/fs-util"
+import { EffectFlock } from "@sente-ai/core/util/effect-flock"
 import { Truncate } from "@/tool/truncate"
 import { Image } from "@/image/image"
 import { decodeDataUrl } from "@/util/data-url"
@@ -60,6 +61,8 @@ import { SessionTable } from "@sente-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
 import { SessionTodoFollowup } from "./todo-followup"
 import { SessionGoalRunner } from "./goal-runner"
+import { SessionGoal } from "./goal"
+import { Persistent } from "./persistent"
 import { BackgroundJob } from "@/background/job"
 import { TuiEvent } from "@/server/tui-event"
 import { Todo } from "./todo"
@@ -186,7 +189,7 @@ const layer = Layer.effect(
       toast: (message, variant = "info") =>
         events.publish(TuiEvent.ToastShow, { message, variant, duration: 8000 }).pipe(Effect.ignore),
       isBusy: (sessionID) => status.get(sessionID).pipe(Effect.map((current) => current.type !== "idle")),
-      cancelRun: (sessionID) => state.cancel(sessionID),
+      cancelRun: state.cancel,
       prompt: (input) => prompt(input as PromptInput),
       currentModel: (sessionID) => currentModel(sessionID),
       lastAssistant: (sessionID) => lastAssistant(sessionID),
@@ -1045,8 +1048,9 @@ const layer = Layer.effect(
         return [{ ...part, messageID: info.id, sessionID: input.sessionID }]
       })
 
+      const activeGoal = SessionGoal.read(current.metadata)
       const resolvedParts = yield* Effect.forEach(input.parts, resolvePart, { concurrency: "unbounded" }).pipe(
-        Effect.map((x) => x.flat().map(assign)),
+        Effect.map((x) => x.flat().map((part) => Persistent.mark(activeGoal, assign(part)))),
       )
 
       yield* plugin.trigger(
@@ -1106,6 +1110,11 @@ const layer = Layer.effect(
       "SessionPrompt.prompt",
     )(function* (input: PromptInput) {
       const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+      if (Persistent.ownedElsewhere(SessionGoal.read(session.metadata))) {
+        const error = new NamedError.Unknown({ message: Persistent.ownerNotice(ProviderQuota.language()) })
+        yield* events.publish(Session.Event.Error, { sessionID: input.sessionID, error: error.toObject() })
+        throw error
+      }
       yield* revert.cleanup(session)
       const message = yield* createUserMessage(input)
       yield* sessions.touch(input.sessionID)
@@ -1120,6 +1129,7 @@ const layer = Layer.effect(
       }
 
       if (input.noReply === true) return message
+      yield* goals.wake(input.sessionID)
       return yield* loop({ sessionID: input.sessionID })
     })
 
@@ -1468,6 +1478,10 @@ const layer = Layer.effect(
                 }),
               )
 
+            // End a Persistent task on a refusal before another tool step,
+            // retry, compaction or a reviewer can override that decision.
+            if (handle.refusal && (yield* goals.beforeStep(session, handle.refusal))) return "break" as const
+
             if (structured !== undefined) {
               handle.message.structured = structured
               handle.message.finish = handle.message.finish ?? "stop"
@@ -1655,7 +1669,9 @@ const layer = Layer.effect(
       return yield* state.ensureRunning(
         input.sessionID,
         lastAssistant(input.sessionID),
-        runLoop(input.sessionID).pipe(Effect.onExit((exit) => goals.afterLoop(input.sessionID, exit))),
+        goals
+          .timed(input.sessionID, runLoop(input.sessionID))
+          .pipe(Effect.onExit((exit) => goals.afterLoop(input.sessionID, exit))),
       )
     })
 
@@ -1682,7 +1698,7 @@ const layer = Layer.effect(
       }
       // The built-in /goal runs the goal loop (session/goal-runner.ts); undefined means a user's
       // own `goal` command runs as a normal template below.
-      if (input.command === Command.Default.GOAL) {
+      if (input.command === Command.Default.GOAL || input.command === Command.Default.PERSISTENT) {
         const handled = yield* goals.command(input)
         if (handled) return handled
       }
@@ -1932,6 +1948,7 @@ export const node = LayerNode.make({
     Config.node,
     Permission.node,
     FSUtil.node,
+    EffectFlock.node,
     MCP.node,
     LSP.node,
     ToolRegistry.node,

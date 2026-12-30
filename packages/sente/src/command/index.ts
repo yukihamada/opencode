@@ -1,4 +1,5 @@
 import { LayerNode } from "@sente-ai/core/effect/layer-node"
+import { PersistentCommand } from "@sente-ai/core/session/persistent"
 import path from "path"
 import { InstanceState } from "@/effect/instance-state"
 import { EffectBridge } from "@/effect/bridge"
@@ -54,6 +55,7 @@ export const Default = {
   REVIEW: "review",
   GUIDE: "guide",
   GOAL: "goal",
+  PERSISTENT: "persistent",
 } as const
 
 // A guide the user keeps at <config>/guide.<lang>.md replaces the bundled one for that language.
@@ -137,6 +139,16 @@ const layer = Layer.effect(
         description: GOAL_DESCRIPTION,
         source: "command",
         template: "$ARGUMENTS",
+        hints: ["$ARGUMENTS"],
+      }
+
+      commands[Default.PERSISTENT] = {
+        name: Default.PERSISTENT,
+        description: PersistentCommand.DESCRIPTION,
+        source: "command",
+        get template() {
+          return PersistentCommand.template(process.env)
+        },
         hints: ["$ARGUMENTS"],
       }
 
