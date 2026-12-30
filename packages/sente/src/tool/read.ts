@@ -72,10 +72,11 @@ type Metadata = {
 export const ReadTool = Tool.define<
   typeof Parameters,
   Metadata,
-  FSUtil.Service | Instruction.Service | LSP.Service | Scope.Scope
+  Config.Service | FSUtil.Service | Instruction.Service | LSP.Service | Scope.Scope
 >(
   "read",
   Effect.gen(function* () {
+    const config = yield* Config.Service
     const fs = yield* FSUtil.Service
     const instruction = yield* Instruction.Service
     const lsp = yield* LSP.Service
@@ -269,18 +270,13 @@ export const ReadTool = Tool.define<
 
       if (!stat) return yield* miss(filepath)
 
-      const configSvc = yield* Effect.serviceOption(Config.Service)
-      if (Option.isSome(configSvc)) {
-        const cfg = yield* configSvc.value.get().pipe(Effect.catch(() => Effect.succeed(undefined)))
-        const relative = path.relative(instance.worktree, filepath).replaceAll("\\", "/")
-        if (DataPolicy.blockedPath(relative, cfg?.dataPolicy) || DataPolicy.blockedPath(filepath, cfg?.dataPolicy)) {
-          return yield* Effect.fail(
-            new Error(
-              `Cannot read ${filepath}: the path matches a dataPolicy denyPaths pattern, so its contents must not be sent to the model. ` +
-                "Do not read it again; ask the user for the information you need instead.",
-            ),
-          )
-        }
+      if (DataPolicy.blockedFile(filepath, instance, (yield* config.get()).dataPolicy)) {
+        return yield* Effect.fail(
+          new Error(
+            `Cannot read ${filepath}: the path matches a dataPolicy denyPaths pattern, so its contents must not be sent to the model. ` +
+              "Do not read it again; ask the user for the information you need instead.",
+          ),
+        )
       }
 
       if (stat.type === "Directory") {

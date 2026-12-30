@@ -18,16 +18,27 @@ import { testEffect } from "../lib/effect"
 import { Permission } from "../../src/permission"
 import type * as Tool from "../../src/tool/tool"
 import { Config } from "@/config/config"
-import { RuntimeFlags } from "@/effect/runtime-flags"
+import { TestConfig } from "../fixture/config"
+import type { ConfigV1 } from "@sente-ai/core/v1/config/config"
 import { Git } from "@/git"
 import { Filesystem } from "@/util/filesystem"
 
-const toolLayer = (flags: Partial<RuntimeFlags.Info> = {}) =>
+const toolLayer = (cfg: ConfigV1.Info = {}) =>
   LayerNode.compile(
-    LayerNode.group([CrossSpawnSpawner.node, FSUtil.node, Ripgrep.node, Truncate.node, Agent.node, Git.node]),
+    LayerNode.group([
+      CrossSpawnSpawner.node,
+      FSUtil.node,
+      Ripgrep.node,
+      Truncate.node,
+      Agent.node,
+      Git.node,
+      Config.node,
+    ]),
+    [[Config.node, TestConfig.layer({ get: () => Effect.succeed(cfg) })]],
   )
 
 const it = testEffect(toolLayer())
+const denying = testEffect(toolLayer({ dataPolicy: { mode: "block", denyPaths: ["**/*.env"] } }))
 const rooted = testEffect(Layer.mergeAll(toolLayer(), testInstanceStoreLayer))
 
 const ctx = {
@@ -284,6 +295,29 @@ describe("tool.grep", () => {
       expect(grep.description).toContain("not always installed")
       // The count is capped at the tool's 100-row limit, so the description must say so.
       expect(grep.description).toContain("stops at 100")
+    }),
+  )
+
+  denying.instance("leaves out files under dataPolicy.denyPaths and says so", () =>
+    Effect.gen(function* () {
+      const dir = (yield* TestInstance).directory
+      yield* Effect.promise(() =>
+        Promise.all([
+          Bun.write(path.join(dir, "app.env"), "needle=hidden-value"),
+          Bun.write(path.join(dir, "app.ts"), "needle visible"),
+        ]),
+      )
+      const grep = yield* (yield* GrepTool).init()
+
+      const all = yield* grep.execute({ pattern: "needle", path: dir }, ctx)
+      expect(all.metadata.matches).toBe(1)
+      expect(all.output).toContain("needle visible")
+      expect(all.output).not.toContain("hidden-value")
+      expect(all.output).toContain("Matches in 1 file(s) were left out")
+
+      const one = yield* grep.execute({ pattern: "needle", path: path.join(dir, "app.env") }, ctx)
+      expect(one.output).not.toContain("hidden-value")
+      expect(one.output).toContain("denyPaths")
     }),
   )
 })
