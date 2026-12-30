@@ -9,6 +9,8 @@ import { InstanceState } from "@/effect/instance-state"
 import { assertExternalDirectoryEffect } from "./external-directory"
 import { Instruction } from "../session/instruction"
 import { isPdfAttachment, sniffAttachmentMime } from "@/util/media"
+import { Config } from "@/config/config"
+import { DataPolicy } from "@/config/data-policy"
 import type { Provider } from "@/provider/provider"
 
 export const DEFAULT_READ_LIMIT = 2000
@@ -93,10 +95,11 @@ type Metadata = {
 export const ReadTool = Tool.define<
   typeof Parameters,
   Metadata,
-  FSUtil.Service | Instruction.Service | LSP.Service | Scope.Scope
+  Config.Service | FSUtil.Service | Instruction.Service | LSP.Service | Scope.Scope
 >(
   "read",
   Effect.gen(function* () {
+    const config = yield* Config.Service
     const fs = yield* FSUtil.Service
     const instruction = yield* Instruction.Service
     const lsp = yield* LSP.Service
@@ -289,6 +292,15 @@ export const ReadTool = Tool.define<
       })
 
       if (!stat) return yield* miss(filepath)
+
+      if (DataPolicy.blockedFile(filepath, instance, (yield* config.get()).dataPolicy)) {
+        return yield* Effect.fail(
+          new Error(
+            `Cannot read ${filepath}: the path matches a dataPolicy denyPaths pattern, so its contents must not be sent to the model. ` +
+              "Do not read it again; ask the user for the information you need instead.",
+          ),
+        )
+      }
 
       if (stat.type === "Directory") {
         const items = yield* list(filepath)

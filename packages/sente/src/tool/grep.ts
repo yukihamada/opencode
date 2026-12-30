@@ -1,5 +1,7 @@
 import path from "path"
 import { Effect, Schema } from "effect"
+import { Config } from "@/config/config"
+import { DataPolicy } from "@/config/data-policy"
 import { InstanceState } from "@/effect/instance-state"
 import { FSUtil } from "@sente-ai/core/fs-util"
 import { Ripgrep } from "@sente-ai/core/ripgrep"
@@ -28,6 +30,10 @@ export function formatMatches(
   return output.join("\n")
 }
 
+/** Said out loud: a silent gap reads as "no such text". Names no file, only how many. */
+export const leftOut = (files: number) =>
+  `(Matches in ${files} file(s) were left out: a dataPolicy denyPaths pattern keeps their contents from the model.)`
+
 export const Parameters = Schema.Struct({
   pattern: Schema.String.annotate({ description: "The regex pattern to search for in file contents" }),
   path: Schema.optional(Schema.String).annotate({
@@ -41,6 +47,7 @@ export const Parameters = Schema.Struct({
 export const GrepTool = Tool.define(
   "grep",
   Effect.gen(function* () {
+    const config = yield* Config.Service
     const fs = yield* FSUtil.Service
     const ripgrep = yield* Ripgrep.Service
     return {
@@ -94,16 +101,21 @@ export const GrepTool = Tool.define(
           })
           if (result.length === 0) return empty
 
-          const rows = result.map((item) => ({
+          const policy = (yield* config.get()).dataPolicy
+          const found = result.map((item) => ({
             path: file ? requested : path.resolve(requested, item.entry.path),
             line: item.line,
             text: item.text,
           }))
+          const blocked = new Set(
+            [...new Set(found.map((row) => row.path))].filter((item) => DataPolicy.blockedFile(item, ins, policy)),
+          )
+          const rows = found.filter((row) => !blocked.has(row.path))
 
           const limit = 100
-          const truncated = rows.length === limit
+          const truncated = result.length === limit
           const final = rows
-          if (final.length === 0) return empty
+          if (final.length === 0) return { ...empty, output: `${empty.output}\n\n${leftOut(blocked.size)}` }
 
           const total = rows.length
           const hasMore = truncated || result.length === limit
@@ -115,7 +127,7 @@ export const GrepTool = Tool.define(
               matches: total,
               truncated,
             },
-            output: formatted,
+            output: blocked.size ? `${formatted}\n\n${leftOut(blocked.size)}` : formatted,
           }
         }).pipe(Effect.orDie),
     }

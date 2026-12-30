@@ -2,13 +2,13 @@ import { PermissionV1 } from "@sente-ai/core/v1/permission"
 import { afterEach, describe, expect } from "bun:test"
 import { LayerNode } from "@sente-ai/core/effect/layer-node"
 import { Cause, Effect, Exit, Layer, Stream } from "effect"
+import { symlink } from "fs/promises"
 import path from "path"
 import { Agent } from "../../src/agent/agent"
 import { CrossSpawnSpawner } from "@sente-ai/core/cross-spawn-spawner"
 import { FSUtil } from "@sente-ai/core/fs-util"
 import { Global } from "@sente-ai/core/global"
 import { Config } from "@/config/config"
-import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Ripgrep } from "@sente-ai/core/ripgrep"
 import { LSP } from "@/lsp/lsp"
 import { Permission } from "../../src/permission"
@@ -26,6 +26,8 @@ import {
   tmpdirScoped,
 } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
+import { TestConfig } from "../fixture/config"
+import type { ConfigV1 } from "@sente-ai/core/v1/config/config"
 
 const FIXTURES_DIR = path.join(import.meta.dir, "fixtures")
 
@@ -44,7 +46,7 @@ const ctx = {
   ask: () => Effect.void,
 }
 
-const readLayer = (flags: Partial<RuntimeFlags.Info> = {}) =>
+const readLayer = (cfg: ConfigV1.Info = {}) =>
   LayerNode.compile(
     LayerNode.group([
       Agent.node,
@@ -54,10 +56,13 @@ const readLayer = (flags: Partial<RuntimeFlags.Info> = {}) =>
       LSP.node,
       Ripgrep.node,
       Truncate.node,
+      Config.node,
     ]),
+    [[Config.node, TestConfig.layer({ get: () => Effect.succeed(cfg) })]],
   )
 
 const it = testEffect(Layer.mergeAll(readLayer(), testInstanceStoreLayer))
+const configuredIt = (cfg: ConfigV1.Info) => testEffect(Layer.mergeAll(readLayer(cfg), testInstanceStoreLayer))
 
 const init = Effect.fn("ReadToolTest.init")(function* () {
   const info = yield* ReadTool
@@ -655,6 +660,43 @@ describe("tool.read binary detection", () => {
 
       const err = yield* fail(dir, { filePath: path.join(dir, "module.wasm") })
       expect(err.message).toContain("Cannot read binary file")
+    }),
+  )
+})
+
+describe("tool.read dataPolicy.denyPaths", () => {
+  const configured = configuredIt({ dataPolicy: { mode: "block", denyPaths: ["**/*.env", "secrets/**"] } })
+
+  configured.live("refuses to read a file whose path matches denyPaths", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped({ git: true })
+      yield* put(path.join(dir, "app", ".env"), "TOKEN=secret")
+
+      const err = yield* fail(dir, { filePath: path.join(dir, "app", ".env") })
+      expect(err.message).toContain("dataPolicy denyPaths")
+    }),
+  )
+
+  configured.live("applies project-relative patterns and follows symlinks to the denied file", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped({ git: true })
+      yield* put(path.join(dir, "secrets", "key.txt"), "TOKEN=secret")
+      expect((yield* fail(dir, { filePath: path.join(dir, "secrets", "key.txt") })).message).toContain("denyPaths")
+
+      // Creating a symlink needs extra rights on Windows.
+      if (process.platform === "win32") return
+      yield* Effect.promise(() => symlink(path.join(dir, "secrets", "key.txt"), path.join(dir, "notes.txt")))
+      expect((yield* fail(dir, { filePath: path.join(dir, "notes.txt") })).message).toContain("denyPaths")
+    }),
+  )
+
+  configured.live("still reads files outside denyPaths", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped({ git: true })
+      yield* put(path.join(dir, "src", "index.ts"), "export const ok = true")
+
+      const result = yield* exec(dir, { filePath: path.join(dir, "src", "index.ts") })
+      expect(result.output).toContain("export const ok = true")
     }),
   )
 })
