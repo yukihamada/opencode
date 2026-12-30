@@ -26,6 +26,8 @@ import {
   tmpdirScoped,
 } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
+import { TestConfig } from "../fixture/config"
+import type { ConfigV1 } from "@sente-ai/core/v1/config/config"
 
 const FIXTURES_DIR = path.join(import.meta.dir, "fixtures")
 
@@ -54,10 +56,29 @@ const readLayer = (flags: Partial<RuntimeFlags.Info> = {}) =>
       LSP.node,
       Ripgrep.node,
       Truncate.node,
+      Config.node,
     ]),
+    [[Config.node, TestConfig.layer()]],
+  )
+
+const configuredReadLayer = (cfg: Partial<ConfigV1.Info>) =>
+  LayerNode.compile(
+    LayerNode.group([
+      Agent.node,
+      FSUtil.node,
+      CrossSpawnSpawner.node,
+      Instruction.node,
+      LSP.node,
+      Ripgrep.node,
+      Truncate.node,
+      Config.node,
+    ]),
+    [[Config.node, TestConfig.layer({ get: () => Effect.succeed(cfg) })]],
   )
 
 const it = testEffect(Layer.mergeAll(readLayer(), testInstanceStoreLayer))
+const configuredIt = (cfg: Partial<ConfigV1.Info>) =>
+  testEffect(Layer.mergeAll(configuredReadLayer(cfg), testInstanceStoreLayer))
 
 const init = Effect.fn("ReadToolTest.init")(function* () {
   const info = yield* ReadTool
@@ -639,6 +660,30 @@ describe("tool.read binary detection", () => {
 
       const err = yield* fail(dir, { filePath: path.join(dir, "module.wasm") })
       expect(err.message).toContain("Cannot read binary file")
+    }),
+  )
+})
+
+describe("tool.read dataPolicy.denyPaths", () => {
+  const configured = configuredIt({ dataPolicy: { mode: "block", denyPaths: ["**/*.env", "secrets/**"] } })
+
+  configured.live("refuses to read a file whose path matches denyPaths", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped({ git: true })
+      yield* put(path.join(dir, "app", ".env"), "TOKEN=secret")
+
+      const err = yield* fail(dir, { filePath: path.join(dir, "app", ".env") })
+      expect(err.message).toContain("dataPolicy denyPaths")
+    }),
+  )
+
+  configured.live("still reads files outside denyPaths", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped({ git: true })
+      yield* put(path.join(dir, "src", "index.ts"), "export const ok = true")
+
+      const result = yield* exec(dir, { filePath: path.join(dir, "src", "index.ts") })
+      expect(result.output).toContain("export const ok = true")
     }),
   )
 })
