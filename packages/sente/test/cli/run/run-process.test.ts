@@ -26,6 +26,20 @@ describe("sente run (non-interactive subprocess)", () => {
     60_000,
   )
 
+  // The test model takes text only, so the request must not offer to read images.
+  cliIt.concurrent(
+    "sends a read tool description that matches what the model can take",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        yield* llm.text("ok")
+        sente.expectExit(yield* sente.run("say hi"), 0)
+        const input = JSON.stringify(yield* llm.inputs)
+        expect(input).toContain("cannot see images")
+        expect(input).not.toContain("can read image files")
+      }),
+    60_000,
+  )
+
   cliIt.concurrent(
     "prints each completed text part in order around a tool continuation",
     ({ llm, sente }) =>
@@ -531,6 +545,244 @@ describe("sente run (non-interactive subprocess)", () => {
   // --goal keeps working until the reviewer agrees; it needs a small model for the reviewer.
   const goalConfig = (url: string) => JSON.stringify({ ...testProviderConfig(url), small_model: "test/test-model" })
   const isReview = (hit: { body: Record<string, unknown> }) => JSON.stringify(hit.body).includes("work_log")
+
+  cliIt.concurrent(
+    "--persistent keeps a literal task, verifies it again and returns the final usage",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        yield* llm.textMatch((hit) => !isReview(hit), "draft")
+        yield* llm.textMatch(isReview, "VERDICT: continue\nREASON: add tests\nNEXT: check both modes")
+        yield* llm.textMatch((hit) => !isReview(hit), "both tests pass")
+        yield* llm.textMatch(isReview, "VERDICT: done\nREASON: both modes tested\nNEXT: -")
+        const result = yield* sente.run("", {
+          extraArgs: [
+            "--persistent",
+            "describe --budget 99",
+            "--goal-budget",
+            "1",
+            "--goal-max-rounds",
+            "3",
+            "--persistent-for",
+            "30m",
+            "--format",
+            "json",
+          ],
+          env: { SENTE_CONFIG_CONTENT: goalConfig(llm.url) },
+        })
+        sente.expectExit(result, 0)
+        const events = result.stdout
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line))
+        const goals = events.filter((item) => item.type === "goal")
+        expect(goals).toHaveLength(1)
+        const goal = goals[0].goal
+        expect(goal).toMatchObject({
+          status: "complete",
+          objective: "describe --budget 99",
+          rounds: 1,
+          budget: 1,
+          maxRounds: 3,
+        })
+        expect(goal.persistent.deadline - goal.startedAt).toBe(30 * 60_000)
+        expect(goal.reason).toBe("both modes tested")
+        expect(events.filter((item) => item.type === "text").map((item) => item.part.text)).toEqual([
+          "draft",
+          "both tests pass",
+        ])
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "--persistent stops with exit 8 for a blocker and reports the reason",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        yield* llm.textMatch((hit) => !isReview(hit), "need permission")
+        yield* llm.textMatch(isReview, "VERDICT: blocked\nREASON: missing approval\nNEXT: -")
+        const result = yield* sente.run("", {
+          extraArgs: ["--persistent", "write the draft"],
+          env: { SENTE_CONFIG_CONTENT: goalConfig(llm.url) },
+        })
+        sente.expectExit(result, ExitCode.GoalUnmet)
+        expect(result.stderr).toContain("missing approval")
+        expect(result.stderr).toContain("/persistent resume")
+        expect(result.stderr).toMatch(/sente run --session ses_\S+ --persistent-resume/)
+      }),
+    60_000,
+  )
+
+  cliIt.live(
+    "--persistent reports a time limit during a provider request only as an unmet task",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        yield* llm.hang
+        const result = yield* sente.run("", {
+          extraArgs: ["--persistent", "check progress", "--persistent-for", "2s", "--format", "json"],
+          env: { SENTE_CONFIG_CONTENT: goalConfig(llm.url) },
+          timeoutMs: 30_000,
+        })
+        sente.expectExit(result, ExitCode.GoalUnmet)
+        expect(yield* llm.calls).toBe(1)
+        const events = result.stdout
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line))
+        expect(events.filter((event) => event.type === "error")).toHaveLength(0)
+        expect(events.filter((event) => event.type === "goal").map((event) => event.goal)).toMatchObject([
+          { status: "paused", stoppedBy: "deadline", rounds: 0 },
+        ])
+      }),
+    60_000,
+  )
+
+  cliIt.live(
+    "--persistent gives a readable resume command at a deadline",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        const env = { SENTE_CONFIG_CONTENT: goalConfig(llm.url) }
+        yield* llm.hang
+        const deadline = yield* sente.run("", {
+          extraArgs: ["--persistent", "check progress", "--persistent-for", "2s"],
+          env,
+        })
+        sente.expectExit(deadline, ExitCode.GoalUnmet)
+        expect(deadline.stderr).not.toContain("Aborted")
+        expect(deadline.stderr).toMatch(/sente run --session ses_\S+ --persistent-resume --persistent-for/)
+        expect(yield* llm.calls).toBe(1)
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "--persistent preserves real API failures",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        yield* llm.error(400, { error: { message: "Invalid provider request" } })
+        const failed = yield* sente.run("", {
+          extraArgs: ["--persistent", "check progress", "--format", "json"],
+          env: { SENTE_CONFIG_CONTENT: goalConfig(llm.url) },
+        })
+        sente.expectExit(failed, ExitCode.Network)
+        expect(failed.stdout).toContain("Invalid provider request")
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "--persistent keeps automatic prompts out of plain answers",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        yield* llm.textMatch((hit) => !isReview(hit), "first check")
+        yield* llm.textMatch(isReview, "VERDICT: continue\nREASON: not ready\nNEXT: check again")
+        yield* llm.textMatch((hit) => !isReview(hit), "checks pass")
+        yield* llm.textMatch(isReview, "VERDICT: done\nREASON: verified\nNEXT: -")
+        const result = yield* sente.run("", {
+          extraArgs: ["--persistent", "run both checks"],
+          env: { SENTE_CONFIG_CONTENT: goalConfig(llm.url) },
+        })
+        sente.expectExit(result, 0)
+        expect(result.stdout).toBe("first check\nchecks pass\n")
+        expect(result.stderr).toContain("verified")
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "--persistent cannot spend another request or report success after a tool refusal",
+    ({ home, llm, sente }) =>
+      Effect.gen(function* () {
+        for (const rule of ["ask", "deny"]) {
+          yield* llm.reset
+          yield* llm.tool("write", { filePath: "answer.txt", content: "blocked" })
+          yield* llm.text("incorrect success")
+          yield* llm.textMatch(isReview, "VERDICT: done\nREASON: incorrect success\nNEXT: -")
+          const result = yield* sente.run("", {
+            extraArgs: ["--dir", home, "--persistent", "write an answer", "--format", "json"],
+            env: {
+              SENTE_CONFIG_CONTENT: JSON.stringify({
+                ...testProviderConfig(llm.url),
+                small_model: "test/test-model",
+                permission: { edit: { "*answer.txt": rule } },
+              }),
+            },
+          })
+          sente.expectExit(result, ExitCode.GoalUnmet)
+          const events = result.stdout
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line))
+          expect(events.find((event) => event.type === "goal")?.goal).toMatchObject({
+            status: "paused",
+            stoppedBy: "refused",
+            judgeCost: 0,
+            rounds: 0,
+          })
+          expect(result.stdout).not.toContain("incorrect success")
+          expect(yield* Effect.promise(() => Bun.file(`${home}/answer.txt`).exists())).toBe(false)
+          expect(yield* llm.calls).toBe(1)
+        }
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "--persistent refuses conflicting flags or an invalid interval before calling the provider",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        for (const extraArgs of [
+          ["--persistent", "task", "--goal", "other"],
+          ["--persistent", "task", "--persistent-every", "0s"],
+          ["--persistent", "task", "--persistent-for", "1h --budget=50"],
+          ["--persistent", "task", "--persistent-status"],
+          ["--persistent-resume"],
+        ]) {
+          const result = yield* sente.run("", { extraArgs })
+          sente.expectExit(result, ExitCode.User)
+        }
+        expect(yield* llm.calls).toBe(0)
+      }),
+    60_000,
+  )
+
+  cliIt.concurrent(
+    "--persistent-status is read-only and a new CLI process can resume only a paused task",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        // The general CLI fixture uses :memory:. These four processes must
+        // share one database in their isolated XDG_DATA_HOME.
+        const env = { SENTE_CONFIG_CONTENT: goalConfig(llm.url), SENTE_DB: "persistent-test.db" }
+        const run = (...args: string[]) => sente.run("", { env, extraArgs: ["--format", "json", ...args] })
+        const event = (stdout: string) =>
+          stdout
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line))
+            .find((event) => event.type === "goal")
+        yield* llm.textMatch((hit) => !isReview(hit), "waiting for approval")
+        yield* llm.textMatch(isReview, "VERDICT: blocked\nREASON: approval required\nNEXT: -")
+        const paused = yield* run("--persistent", "check export", "--persistent-for", "1h")
+        sente.expectExit(paused, ExitCode.GoalUnmet)
+        const { sessionID, goal } = event(paused.stdout)
+        const status = yield* run("--session", sessionID, "--persistent-status")
+        sente.expectExit(status, 0)
+        expect(event(status.stdout).goal).toEqual(goal)
+        expect(yield* llm.calls).toBe(2)
+        yield* llm.textMatch((hit) => !isReview(hit), "verified")
+        yield* llm.textMatch(isReview, "VERDICT: done\nREASON: export works\nNEXT: -")
+        const finished = yield* run("--session", sessionID, "--persistent-resume")
+        sente.expectExit(finished, 0)
+        const end = event(finished.stdout).goal
+        expect(end.id).toBe(goal.id)
+        expect(end.persistent.deadline).toBe(goal.persistent.deadline)
+        expect(end.persistent.runID).not.toBe(goal.persistent.runID)
+        const again = yield* run("--session", sessionID, "--persistent-resume")
+        sente.expectExit(again, ExitCode.GoalUnmet)
+        expect(event(again.stdout)).toBeUndefined()
+        expect(yield* llm.calls).toBe(4)
+      }),
+    90_000,
+  )
 
   cliIt.concurrent(
     "--goal exits 0 and says the goal is met when the reviewer agrees",

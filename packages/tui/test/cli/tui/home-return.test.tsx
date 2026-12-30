@@ -177,6 +177,26 @@ test.each([40, 80, 140])("home shows latest work below prompt and opens by click
   } finally { app.renderer.destroy() }
 })
 
+test("home identifies a paused persistent task and opens its conversation without starting a turn", async () => {
+  await using tmp = await tmpdir()
+  const goal = {
+    id: "opened",
+    objective: "fix export",
+    status: "paused",
+    persistent: { deadline: Date.now() + 60_000 },
+  }
+  const { app, ctx, click } = await mount(tmp.path, 80, 24, [session("check", 400, { metadata: { goal } })])
+  try {
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("Task check")
+    expect(frame).toMatch(/∞ (Paused|一時停止中)/)
+    await click("home-previous-work")
+    expect(ctx.route.data).toEqual({ type: "session", sessionID: "check" })
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
 test("home preserves drafts and attachments and does not resume through an open dialog", async () => {
   await using tmp = await tmpdir()
   const { app, ctx, click, resume } = await mount(tmp.path, 80)

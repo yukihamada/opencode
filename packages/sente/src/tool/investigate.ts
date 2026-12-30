@@ -2,14 +2,19 @@ import path from "path"
 import { Effect, Schema } from "effect"
 import { FSUtil } from "@sente-ai/core/fs-util"
 import { Ripgrep } from "@sente-ai/core/ripgrep"
+import { Config } from "@/config/config"
+import { DataPolicy } from "@/config/data-policy"
 import { InstanceState } from "@/effect/instance-state"
 import { Tool } from "./tool"
 import { ReadTool } from "./read"
+import { leftOut } from "./grep"
 import { assertExternalDirectoryEffect } from "./external-directory"
 
 export const Parameters = Schema.Struct({
   pattern: Schema.String.check(Schema.isMinLength(1)).annotate({ description: "Regex to search for" }),
-  path: Schema.optional(Schema.String).annotate({ description: "File or directory; defaults to the working directory" }),
+  path: Schema.optional(Schema.String).annotate({
+    description: "File or directory; defaults to the working directory",
+  }),
   include: Schema.optional(Schema.String).annotate({ description: "File glob, e.g. *.{ts,tsx}" }),
   context: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 30 }))).annotate({
     description: "Lines before and after each match (default 15)",
@@ -37,6 +42,7 @@ export function mergeRanges(matches: readonly { file: string; line: number }[], 
 export const InvestigateTool = Tool.define(
   "investigate",
   Effect.gen(function* () {
+    const config = yield* Config.Service
     const fs = yield* FSUtil.Service
     const ripgrep = yield* Ripgrep.Service
     const reader = yield* ReadTool
@@ -64,8 +70,18 @@ export const InvestigateTool = Tool.define(
             include: params.include,
             limit: limit + 1,
           })
+          const policy = (yield* config.get()).dataPolicy
+          const found = matches
+            .slice(0, limit)
+            .map((match) => ({ file: path.resolve(cwd, match.entry.path), line: match.line }))
+          // Reading a blocked file fails, which would lose the snippets from every other file.
+          const blocked = new Set(
+            [...new Set(found.map((match) => match.file))].filter((file) =>
+              DataPolicy.blockedFile(file, instance, policy),
+            ),
+          )
           const ranges = mergeRanges(
-            matches.slice(0, limit).map((match) => ({ file: path.resolve(cwd, match.entry.path), line: match.line })),
+            found.filter((match) => !blocked.has(match.file)),
             params.context ?? 15,
           )
           const output: string[] = []
@@ -84,18 +100,18 @@ export const InvestigateTool = Tool.define(
           return {
             title: params.pattern,
             metadata: {
-              matches: Math.min(matches.length, limit),
+              matches: found.filter((match) => !blocked.has(match.file)).length,
               ranges: Math.min(ranges.length, 4),
               truncated,
               loaded: [...loaded],
             },
             output:
-              output.length === 0
+              (output.length === 0
                 ? "No matches found"
                 : output.join("\n\n") +
                   (truncated
                     ? "\n\n(Investigation truncated. Narrow path/pattern or read the shown file and line ranges to continue.)"
-                    : ""),
+                    : "")) + (blocked.size ? `\n\n${leftOut(blocked.size)}` : ""),
           }
         }).pipe(Effect.orDie),
     }

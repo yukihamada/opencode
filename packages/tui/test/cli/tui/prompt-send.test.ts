@@ -154,6 +154,33 @@ describe("prompt refused by a UserPromptSubmit hook", () => {
     expect(hookBlockedText("no secrets", "ja-JP").title).toBe("フックにより送信を止めました")
   })
 
+  test("persistent commands confirmed before disconnect do not offer a duplicate submission", async () => {
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => Response.json({ name: "UnknownError" }, { status: 503 }),
+    })
+    const stashed: unknown[] = []
+    const client = createSenteClient({ baseUrl: server.url.toString() })
+    const submit = (id: string) =>
+      deliverPrompt(
+        client,
+        {
+          ...submission(),
+          sessionID: "ses_first",
+          messageID: id,
+          commands: ["persistent"],
+          text: "/persistent check tests",
+        },
+        { push: (entry) => stashed.push(entry) },
+        (session, message) => session === "ses_first" && message === "msg_received",
+      )
+    expect((await submit("msg_received")).sent).toBe(true)
+    expect(stashed).toHaveLength(0)
+    expect((await submit("msg_unconfirmed")).sent).toBe(false)
+    expect(stashed).toHaveLength(1)
+  })
+
   test("other failures are still stashed", async () => {
     using server = Bun.serve({
       port: 0,

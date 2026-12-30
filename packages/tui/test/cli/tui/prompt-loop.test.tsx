@@ -1,5 +1,6 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, test } from "bun:test"
+import { PersistentCommand } from "@sente-ai/core/session/persistent"
 import { TextareaRenderable } from "@opentui/core"
 import { testRender, useRenderer } from "@opentui/solid"
 import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
@@ -19,6 +20,7 @@ import { RouteProvider } from "../../../src/context/route"
 import { ToastProvider, useToast } from "../../../src/ui/toast"
 import { DialogProvider, useDialog } from "../../../src/ui/dialog"
 import { Prompt, type PromptRef } from "../../../src/component/prompt"
+import { readGoal } from "../../../src/util/goal"
 import { DataProvider } from "../../../src/context/data"
 import { EditorContextProvider } from "../../../src/context/editor"
 import { LocationProvider } from "../../../src/context/location"
@@ -69,9 +71,9 @@ function model(id: string): Model {
 
 const sessionID = "ses_loop_test"
 
-async function setup() {
+async function setup(width = 120, language = "ja", template = PersistentCommand.template({})) {
   const tmp = await tmpdir()
-  await Bun.write(path.join(tmp.path, "kv.json"), JSON.stringify({ language: "ja" }))
+  await Bun.write(path.join(tmp.path, "kv.json"), JSON.stringify({ language }))
   await Bun.write(path.join(tmp.path, "model.json"), JSON.stringify({ recent: [{ providerID: "teai", modelID: "auto" }] }))
   const provider = { id: "teai", name: "teai", env: [], models: { auto: model("auto") } }
   const prompts: Array<{ at: number; text: string; messageID?: string }> = []
@@ -82,7 +84,16 @@ async function setup() {
     if (url.pathname === "/config/providers") return json({ providers: [provider], default: { teai: "auto" } })
     if (url.pathname === "/provider") return json({ all: [provider], default: { teai: "auto" }, connected: ["teai"] })
     if (url.pathname === "/agent") return json([{ name: "build", mode: "primary", native: true, options: {}, permission: [] }])
-    if (url.pathname === "/command") return json([{ name: "review", description: "Review", hints: [], template: "" }])
+    if (url.pathname === "/command")
+      return json([
+        { name: "review", description: "Review", hints: [], template: "" },
+        {
+          name: "persistent",
+          description: PersistentCommand.DESCRIPTION,
+          hints: ["$ARGUMENTS"],
+          template,
+        },
+      ])
     return undefined
   })
   const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -174,7 +185,7 @@ async function setup() {
       </TestTuiContexts>
     )
   }
-  const app = await testRender(() => <Harness />, { width: 120, height: 24 })
+  const app = await testRender(() => <Harness />, { width, height: 24 })
   await wait(() => !!ctx && ctx.local.model.ready && ctx.sync.status === "complete")
   prompt.focus()
   await wait(() => app.renderer.currentFocusedEditor instanceof TextareaRenderable)
@@ -195,6 +206,223 @@ async function setup() {
   const finishRun = () => server.release.splice(0).forEach((resolve) => resolve())
   return { app, ctx, prompts, aborts, server, finishRun, submit, emit, teardown, prompt: () => prompt }
 }
+
+test("persistent is opt-in, applies to one plain request and never treats that request as a control", async () => {
+  const s = await setup(80)
+  try {
+    await s.app.renderOnce()
+    expect(s.app.captureCharFrame()).toContain("/persistent")
+    s.prompt().set({ input: "/persistent", parts: [] })
+    await s.app.renderOnce()
+    s.app.mockInput.pressEnter()
+    await wait(() => s.prompt().current.input === "")
+    await s.app.renderOnce()
+    expect(s.app.captureCharFrame()).toContain("次の依頼のみ")
+    expect(s.prompts).toEqual([])
+    await s.submit("/persistent off")
+    expect(s.app.captureCharFrame()).not.toContain("次の依頼のみ")
+    await s.submit("/persistent on")
+    await s.submit("clear")
+    await wait(() => s.prompts.length > 0)
+    expect(s.prompts[0].text).toBe("/persistent -- clear")
+    await s.submit("just a question")
+    await wait(() => s.prompts.length === 2)
+    expect(s.prompts[1].text).toBe("just a question")
+    expect(s.server.bodies[1].command).toBeUndefined()
+    await s.submit("/persistent --for 0h task")
+    expect(s.prompt().current.input).toContain("--for 0h task")
+    expect(s.ctx.toast.currentToast?.message).toContain("--for")
+    expect(s.prompts).toHaveLength(2)
+    await s.submit("/persistent --for 1h fix\nboth menus")
+    await wait(() => s.prompts.length === 3)
+    expect(s.prompts[2].text).toBe("/persistent --for 1h fix\nboth menus")
+  } finally {
+    await s.teardown()
+  }
+})
+
+test.each([40, 72, 80])("persistent previews server limits and usage before sending at %i columns", async (width) => {
+  const custom = { SENTE_GOAL_BUDGET_USD: "10", SENTE_GOAL_MAX_ROUNDS: "50" }
+  for (const language of ["ja", "en"]) {
+    for (const template of [PersistentCommand.template({}), PersistentCommand.template(custom), "$ARGUMENTS"]) {
+      const s = await setup(width, language, template)
+      try {
+        await s.app.renderOnce()
+        s.prompt().set({ input: "/persistent", parts: [] })
+        await s.app.renderOnce()
+        s.app.mockInput.pressEnter()
+        await wait(() => s.prompt().current.input === "")
+        await s.app.renderOnce()
+        const frame = s.app.captureCharFrame()
+        const ja = language === "ja"
+        expect(frame).toContain(ja ? "追加料金に注意" : "May cost extra")
+        expect(s.prompts).toHaveLength(0)
+        if (template === "$ARGUMENTS") {
+          expect(frame).toContain(ja ? "接続先の設定" : "depend on the server")
+          expect(frame).not.toContain("$3")
+          continue
+        }
+        const configured = template === PersistentCommand.template(custom)
+        expect(frame).toContain(ja ? "24時間" : "24h")
+        expect(frame).toContain(configured ? "$10" : "$3")
+        expect(frame).toContain((configured ? "50" : "20") + (ja ? "回" : " rounds"))
+      } finally {
+        await s.teardown()
+      }
+    }
+  }
+})
+
+test.each([40, 72, 80, 120])("persistent progress, controls and steering at %i columns", async (width) => {
+  const s = await setup(width, "en")
+  try {
+    const goal = {
+      id: "goal-test",
+      objective: "Verify both menus",
+      status: "active",
+      rounds: 2,
+      maxRounds: 10,
+      budget: 3,
+      spent: 0.21,
+      judgeCost: 0.01,
+      reason: "Mobile missing",
+      persistent: { deadline: Date.now() + 43_200_000, next: "Test mobile" },
+    }
+    const update = (info: typeof goal) =>
+      s.emit({
+        type: "session.updated",
+        properties: {
+          info: { id: sessionID, title: "Menu", directory, time: { created: 1, updated: 1 }, metadata: { goal: info } },
+        },
+      })
+    update(goal)
+    await wait(() => Boolean(s.ctx.sync.session.get(sessionID)?.metadata?.goal))
+    await s.app.renderOnce()
+    const frame = s.app.captureCharFrame()
+    expect(frame).toContain("Persistent")
+    expect(frame).toContain("Running")
+    expect(frame).toContain("Pause")
+    expect(frame).toContain("Test mobile")
+    const checking = { ...goal, persistent: { ...goal.persistent, reviewing: true } }
+    update(checking)
+    await wait(() => readGoal(s.ctx.sync.session.get(sessionID)?.metadata)?.persistent?.reviewing === true)
+    await s.app.renderOnce()
+    expect(s.app.captureCharFrame()).toContain("Reviewing")
+    expect(s.app.captureCharFrame()).toContain("Checking the result")
+    expect(s.app.captureCharFrame()).toContain("$0.21/$3.00")
+    expect(s.app.captureCharFrame()).toMatch(/left \d{2}:\d{2}:\d{2}/)
+    expect(s.app.captureCharFrame()).toContain("Pause")
+    expect(s.app.captureCharFrame()).not.toContain("Test mobile")
+    await s.submit("also check tablets")
+    await wait(() => s.prompts.length === 1)
+    expect(s.prompts[0].text).toBe("also check tablets")
+    await s.submit("/persistent status")
+    await wait(() => s.ctx.dialog.stack.length === 1)
+    await s.app.renderOnce()
+    expect(s.app.captureCharFrame()).toContain("Verify both menus")
+    expect(s.app.captureCharFrame()).not.toContain("Mobile missing")
+    expect(s.app.captureCharFrame()).not.toContain("Test mobile")
+    expect(s.app.captureCharFrame()).toContain("$3.00")
+    expect(s.app.captureCharFrame()).toContain("$0.01")
+    expect(s.prompts).toHaveLength(1)
+    s.app.mockInput.pressEnter()
+    await wait(() => s.prompts.length === 2)
+    expect(s.prompts[1].text).toBe("/persistent pause")
+    update({ ...goal, status: "paused", reason: "Needs approval" })
+    await wait(() => s.ctx.toast.currentToast?.message.includes("Needs approval") === true)
+    const result = assistant("msg_2", "msg_1", 0.21)
+    result.tokens.input = 97_000
+    s.emit({ type: "message.updated", properties: { sessionID, info: user("msg_1") } })
+    s.emit({ type: "message.updated", properties: { sessionID, info: result } })
+    await wait(() => s.ctx.sync.data.message[sessionID]?.some((item) => item.id === result.id) ?? false)
+    await s.app.renderOnce()
+    expect(s.app.captureCharFrame()).toContain("Resume")
+    // This harness mounts Prompt without the app's palette key binding.
+    expect(s.app.captureCharFrame()).toContain(" commands")
+    if (width === 40) expect(s.app.captureCharFrame()).not.toMatch(/turn \$|今回 ¥/)
+    if (width === 120) expect(s.app.captureCharFrame()).toMatch(/turn \$0\.21 \/ today \$|今回 ¥[\d,]+ \/ 今日 ¥/)
+    await s.submit("/persistent resume")
+    await wait(() => s.prompts.length === 3)
+    expect(s.prompts[2].text).toBe("/persistent resume")
+    update({ ...goal, status: "active", reason: "" })
+    await wait(() => readGoal(s.ctx.sync.session.get(sessionID)?.metadata)?.status === "active")
+    expect(s.ctx.toast.currentToast?.message ?? "").not.toContain("Needs approval")
+    update({ ...goal, status: "paused", rounds: 200, maxRounds: 200 })
+    await wait(() => readGoal(s.ctx.sync.session.get(sessionID)?.metadata)?.rounds === 200)
+    await s.app.renderOnce()
+    expect(s.app.captureCharFrame()).toContain("Details")
+    await s.submit("/persistent resume")
+    expect(s.ctx.toast.currentToast?.message).toContain("200-round ceiling")
+    expect(s.prompts).toHaveLength(3)
+  } finally {
+    await s.teardown()
+  }
+})
+
+test("persistent stop, extending a limit and clearing the task are distinct from regular prompts", async () => {
+  const s = await setup(80, "en")
+  try {
+    const goal = {
+      id: "test",
+      objective: "review export",
+      status: "active",
+      spent: 1,
+      budget: 1,
+      persistent: { deadline: Date.now() + 120_000 },
+    }
+    const update = (value?: typeof goal) =>
+      s.emit({
+        type: "session.updated",
+        properties: {
+          info: {
+            id: sessionID,
+            title: "Export",
+            directory,
+            time: { created: 1, updated: 1 },
+            metadata: { goal: value },
+          },
+        },
+      })
+    update(goal)
+    await wait(() => s.ctx.sync.session.get(sessionID)?.metadata?.goal !== undefined)
+    await s.submit("止めて。")
+    await wait(() => s.prompts.length === 1)
+    expect(s.prompts[0].text).toBe("/persistent pause")
+    update({ ...goal, status: "paused" })
+    await wait(() => s.ctx.toast.currentToast?.message.includes("Goal paused") === true)
+    await s.submit("/persistent status")
+    await wait(() => s.ctx.dialog.stack.length === 1)
+    await s.app.renderOnce()
+    expect(s.app.captureCharFrame()).toContain("Set limits")
+    s.app.mockInput.pressEnter()
+    await wait(() => s.prompt().current.input === "/persistent resume --budget ")
+    expect(s.prompts).toHaveLength(1)
+    s.ctx.toast.show({ message: "Another notification", variant: "info" })
+    update()
+    await wait(() => s.ctx.sync.session.get(sessionID)?.metadata?.goal === undefined)
+    await s.app.renderOnce()
+    expect(s.ctx.toast.currentToast?.message).toBe("Another notification")
+    expect(s.app.captureCharFrame()).not.toContain("Resume ›")
+  } finally {
+    await s.teardown()
+  }
+})
+
+test("persistent does not become a nested or overlapping timer", async () => {
+  const s = await setup()
+  try {
+    await s.submit("/loop 1m /persistent --budget 1 do this")
+    expect(s.ctx.loop.list()).toHaveLength(0)
+    await s.submit("/loop 1m check the build")
+    expect(s.ctx.loop.list()).toHaveLength(1)
+    await s.submit("/persistent check another build")
+    expect(s.prompts).toHaveLength(0)
+    expect(s.prompt().current.input).toBe("/persistent check another build")
+    expect(s.ctx.toast.currentToast?.message).toContain("/loop")
+  } finally {
+    await s.teardown()
+  }
+})
 
 test("/loop is handled locally: registers, clears the input, shows the footer and sends ~5s later", async () => {
   const s = await setup()

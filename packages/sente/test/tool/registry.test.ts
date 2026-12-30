@@ -188,6 +188,33 @@ describe("tool.registry", () => {
     }),
   )
 
+  it.instance("tells a model that cannot see images so, instead of offering to read them", () =>
+    Effect.gen(function* () {
+      const registry = yield* ToolRegistry.Service
+      const agent = yield* (yield* Agent.Service).defaultInfo()
+      const describe = (media?: { image: boolean; pdf: boolean }) =>
+        registry
+          .tools({ providerID: ProviderV2.ID.sente, modelID: ModelV2.ID.make("test"), agent, media })
+          .pipe(Effect.map((tools) => tools.find((tool) => tool.id === "read")?.description))
+
+      const both = yield* describe({ image: true, pdf: true })
+      expect(both).toContain("can read image files and PDFs")
+      expect(both).toBe(yield* describe())
+
+      const neither = yield* describe({ image: false, pdf: false })
+      expect(neither).toContain("cannot see images")
+      expect(neither).toContain("cannot take PDFs")
+      expect(neither).not.toContain("can read image files")
+      // Only the media line changes.
+      expect(neither).toContain("do not re-read it")
+
+      const imageOnly = yield* describe({ image: true, pdf: false })
+      expect(imageOnly).toContain("can read image files")
+      expect(imageOnly).toContain("cannot take PDFs")
+      expect(imageOnly).not.toContain("cannot see images")
+    }),
+  )
+
   it.instance("hides task background parameter unless experimental background subagents are enabled", () =>
     Effect.gen(function* () {
       const registry = yield* ToolRegistry.Service

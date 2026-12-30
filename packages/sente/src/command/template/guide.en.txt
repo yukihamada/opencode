@@ -20,3 +20,9 @@
 - Continue stopped work: `te resume`
 - Check your setup: `te doctor`
 - Contact and bug reports: https://teai.io/contact
+
+## 5. Follow a task through with Persistent mode
+- Try `/persistent Fix the failing tests, run them again and show the results`. Use `/persistent` alone for the next task. Send corrections as ordinary messages.
+- Use `/persistent status` for progress, costs and the next step, `/persistent pause` to stop, and `/persistent resume` to continue. Restarting the app requires a manual resume.
+- Defaults are 24 hours, an estimated $3 and 20 automatic continuations. Reviews may cost extra. Set limits with `/persistent --for 30m --budget 1 task`. Existing approvals still apply.
+- Use `/persistent --every 5m Check the build until it finishes` to wait five minutes between checks without calling the model. Keep Sente open while it runs.

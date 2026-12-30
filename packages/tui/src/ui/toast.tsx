@@ -66,6 +66,17 @@ function init() {
         setStore("currentToast", null)
       }, toastOptions.duration).unref()
     },
+    /** Dismiss only this notification when the caller leaves the state that produced it. */
+    showScoped(options: ToastInput) {
+      toast.show(options)
+      const handle = timeoutHandle
+      return () => {
+        if (!handle || handle !== timeoutHandle) return
+        clearTimeout(handle)
+        timeoutHandle = null
+        setStore("currentToast", null)
+      }
+    },
     error: (err: any) => {
       if (err instanceof Error)
         return toast.show({

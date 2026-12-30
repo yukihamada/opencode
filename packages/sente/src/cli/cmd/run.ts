@@ -1,5 +1,6 @@
 import type { PermissionV1 } from "@sente-ai/core/v1/permission"
 import { FSUtil } from "@sente-ai/core/fs-util"
+import { PersistentCommand } from "@sente-ai/core/session/persistent"
 // CLI entry point for `opencode run` and `opencode --mini`.
 //
 // Handles three modes:
@@ -73,6 +74,7 @@ type SessionInfo = {
   id: string
   title?: string
   directory?: string
+  metadata?: Record<string, unknown>
   /** Made (created or forked) by this run rather than an existing session it joined. */
   created?: boolean
 }
@@ -195,12 +197,33 @@ export const RunCommand = effectCmd({
           "keep working until a reviewer agrees this condition is met (same as /goal); stops at --goal-budget, --goal-max-rounds, a repeated gap or a blocker; exits 8 if unmet",
         type: "string",
       })
+      .option("persistent", {
+        describe:
+          "work on this task until verified, blocked or limited. Uses --goal-budget and --goal-max-rounds. Exits 8 if unmet",
+        type: "string",
+      })
+      .option("persistent-resume", {
+        describe: "resume a paused task in --session without resetting usage",
+        type: "boolean",
+      })
+      .option("persistent-status", {
+        describe: "inspect a Persistent task in --session without starting a turn",
+        type: "boolean",
+      })
+      .option("persistent-for", {
+        describe: "time limit for Persistent mode, e.g. 30m or 2h (max 24h)",
+        type: "string",
+      })
+      .option("persistent-every", {
+        describe: "rest between Persistent checks, e.g. 5m (minimum 10s)",
+        type: "string",
+      })
       .option("goal-budget", {
         describe: "USD the goal may spend, turns and reviews together, even with --auto (default 3, or SENTE_GOAL_BUDGET_USD)",
         type: "number",
       })
       .option("goal-max-rounds", {
-        describe: "most automatic continuations for --goal (default 20, or SENTE_GOAL_MAX_ROUNDS)",
+        describe: "most automatic continuations for --goal or --persistent (default 20, or SENTE_GOAL_MAX_ROUNDS)",
         type: "number",
       })
       .option("continue", {
@@ -389,24 +412,61 @@ export const RunCommand = effectCmd({
 
       // `--goal <condition>` is `--command goal [--budget N] [--max-rounds N] <condition>`. The
       // limits travel in the command arguments, so they reach an --attach server too.
-      if (args.goal !== undefined) {
-        if (args.command) await die("--goal cannot be used with --command")
-        if (!args.goal.trim()) await die("--goal needs a condition")
+      const resume = args["persistent-resume"]
+      const inspect = args["persistent-status"]
+      const persistent = args.persistent !== undefined || resume
+      if (
+        inspect &&
+        (!args.session ||
+          persistent ||
+          args.continue ||
+          args.fork ||
+          args.command ||
+          args.goal !== undefined ||
+          rawMessage.trim() ||
+          args.file?.length ||
+          args.share ||
+          interactive)
+      )
+        await die("--persistent-status needs --session with no other task, message or attachments")
+      for (const key of ["persistent-for", "persistent-every"] as const) {
+        const value = args[key]
+        if (value !== undefined && (typeof value !== "string" || /\s/.test(value)))
+          await die(`--${key} needs a single duration such as 30m`)
+      }
+      if (persistent && typeof args.persistent !== "string" && !resume) await die("--persistent needs exactly one task")
+      if (persistent && args.goal !== undefined) await die("--persistent cannot be used with --goal")
+      if (!persistent && (args["persistent-for"] !== undefined || args["persistent-every"] !== undefined))
+        await die("--persistent-for and --persistent-every need --persistent or --persistent-resume")
+      if (
+        resume &&
+        (!args.session || args.fork || args.persistent !== undefined || rawMessage.trim() || args.file?.length)
+      )
+        await die("--persistent-resume needs --session and no new task, fork or attachments")
+      if (args.goal !== undefined || persistent) {
+        if (args.command) await die(`${persistent ? "--persistent" : "--goal"} cannot be used with --command`)
+        if (!resume && !(args.persistent ?? args.goal)?.trim())
+          await die(persistent ? "--persistent needs a task" : "--goal needs a condition")
         const rounds = args["goal-max-rounds"]
         if (rounds !== undefined && (!Number.isInteger(rounds) || rounds < 1))
           await die("--goal-max-rounds must be a positive integer")
         const budget = args["goal-budget"]
         if (budget !== undefined && !(Number.isFinite(budget) && budget > 0)) await die("--goal-budget must be a positive amount")
-        args.command = "goal"
+        args.command = persistent ? "persistent" : "goal"
         // `--loop`: --goal always means the built-in loop, even next to a user's own goal command.
         message = [
-          "--loop",
+          ...(persistent ? (resume ? ["resume"] : []) : ["--loop"]),
+          ...(args["persistent-for"] !== undefined ? [`--for=${args["persistent-for"]}`] : []),
+          ...(args["persistent-every"] !== undefined ? [`--every=${args["persistent-every"]}`] : []),
           ...(budget !== undefined ? [`--budget ${budget}`] : []),
           ...(rounds !== undefined ? [`--max-rounds ${rounds}`] : []),
-          [args.goal, message].filter((item) => item.trim()).join("\n\n"),
+          ...(persistent && !resume ? ["--"] : []),
+          [args.persistent ?? args.goal ?? "", persistent ? rawMessage : message]
+            .filter((item) => item.trim())
+            .join("\n\n"),
         ].join(" ")
       } else if (args["goal-max-rounds"] !== undefined || args["goal-budget"] !== undefined) {
-        await die("--goal-max-rounds and --goal-budget need --goal")
+        await die("--goal-max-rounds and --goal-budget need --goal or --persistent")
       }
 
       if (interactive && args.command) {
@@ -552,9 +612,16 @@ export const RunCommand = effectCmd({
 
       const piped = await readRunStdin({ hasMessage: Boolean(message?.trim()) })
       message = resolveRunInput(message, piped) ?? ""
+      if (persistent) {
+        if (resume && piped?.trim()) await die("--persistent-resume does not accept piped text")
+        const parsed = PersistentCommand.parse(message, "en")
+        if (parsed.type === "invalid") await die(parsed.reason)
+        if (parsed.type !== (resume ? "resume" : "set")) await die("Invalid Persistent task")
+      }
       const initialInput = resolveRunInput(rawMessage, piped)
 
-      if (message.trim().length === 0 && !args.command && !interactive) {
+      if (inspect && piped?.trim()) await die("--persistent-status does not accept piped text")
+      if (message.trim().length === 0 && !args.command && !interactive && !inspect) {
         await die("You must provide a message or a command")
       }
 
@@ -621,6 +688,7 @@ export const RunCommand = effectCmd({
             id: current.data.id,
             title: current.data.title,
             directory: current.data.directory,
+            metadata: current.data.metadata,
           }
         }
 
@@ -648,6 +716,7 @@ export const RunCommand = effectCmd({
             id: base.id,
             title: base.title,
             directory: base.directory,
+            metadata: base.metadata,
           }
         }
 
@@ -808,6 +877,17 @@ export const RunCommand = effectCmd({
       }
 
       async function execute(sdk: SenteClient) {
+        if (persistent) {
+          const commands = await sdk.command.list()
+          if (
+            !commands.data?.some(
+              (cmd) => cmd.name === "persistent" && cmd.description === PersistentCommand.DESCRIPTION,
+            )
+          )
+            return await die(
+              "The built-in /persistent command is unavailable. Check the server version and custom commands.",
+            )
+        }
         const sess = await session(sdk)
         if (!sess?.id) return await die("Session not found")
         sessionID = sess.id
@@ -827,10 +907,26 @@ export const RunCommand = effectCmd({
           return false
         }
 
+        if (inspect || (!args.attach && sess.metadata?.goal)) {
+          const { SessionGoal } = await import("../../session/goal")
+          const goal = SessionGoal.read(sess.metadata)
+          if (inspect) {
+            if (!goal?.persistent) return await die("No Persistent task in this session", ExitCode.GoalUnmet)
+            if (!emit("goal", { goal })) process.stdout.write(SessionGoal.describe(goal) + EOL)
+            return undefined
+          }
+          const { Persistent } = await import("../../session/persistent")
+          if (Persistent.ownedElsewhere(goal))
+            return await die(
+              "Persistent is running in another process. Send changes from the original session, or use --persistent-status.",
+            )
+        }
+
         // A rejected request can report the same failure over HTTP and the event stream.
         // In JSON mode the first route supplies both the record and the process exit code.
         let requestRejected = false
         let emittedSessionErrorCode: ExitCode | undefined
+        let pendingAbort: unknown
         function reportRequestError(error: unknown) {
           requestRejected = true
           if (emittedSessionErrorCode !== undefined) return emittedSessionErrorCode
@@ -908,6 +1004,8 @@ export const RunCommand = effectCmd({
                 // The goal's closing line is reported once, with the outcome (stderr, or the
                 // `goal` event with --format json); keep the answer stream to the answer.
                 if (typeof part.metadata?.goal === "object") continue
+                // A continuation is a synthetic user prompt, not an answer.
+                if (part.synthetic && part.metadata?.source === "goal") continue
                 if (emit("text", { part })) continue
                 const text = part.text.trim()
                 if (!text) continue
@@ -939,6 +1037,13 @@ export const RunCommand = effectCmd({
               const props = event.properties
               if (props.sessionID !== sessionID || !props.error) continue
               if (args.format === "json" && requestRejected) continue
+              // A deadline can abort a provider stream before the command
+              // returns its outcome. Let the matching paused task explain
+              // that interruption. Real provider errors still surface here.
+              if (persistent && props.error.name === "MessageAbortedError") {
+                pendingAbort = props.error
+                continue
+              }
               let err = String(props.error.name)
               if ("data" in props.error && props.error.data && "message" in props.error.data) {
                 err = String(props.error.data.message)
@@ -1085,6 +1190,11 @@ export const RunCommand = effectCmd({
               const result = await completed
               await release()
               if (result?.error) process.exitCode = result.code ?? ExitCode.Other
+              if (pendingAbort && !result?.error && process.exitCode !== ExitCode.GoalUnmet) {
+                const code = reportRequestError(pendingAbort)
+                process.exitCode = code
+                return await record("error", formatRunError(pendingAbort), code)
+              }
               await record(
                 result?.error ? "error" : "completed",
                 result?.error,
@@ -1102,6 +1212,7 @@ export const RunCommand = effectCmd({
                 command: args.command,
                 arguments: message,
                 variant: args.variant,
+                ...(persistent && files.length ? { parts: files } : {}),
               })
               if (result.error) {
                 const code = reportRequestError(result.error)
@@ -1110,21 +1221,40 @@ export const RunCommand = effectCmd({
                 await record("error", formatRunError(result.error), typeof code === "number" ? code : 1)
                 return
               }
-              if (args.goal !== undefined) {
+              if (args.goal !== undefined || persistent) {
                 // The command returns once the goal loop is done. Say how it ended, and exit
                 // non-zero unless the reviewer agreed the condition is met.
                 const { SessionGoal } = await import("../../session/goal")
                 const info = await client.session.get({ sessionID }).catch(() => undefined)
                 const goal = SessionGoal.read(info?.data?.metadata)
-                if (goal) {
-                  if (!emit("goal", { goal })) process.stderr.write(SessionGoal.settledNote(goal) + EOL)
+                // An attached server can have a different clock. Match this
+                // invocation, never the result of an older completed task.
+                if (persistent && goal?.persistent?.runID !== turn) {
+                  diag(
+                    "warn",
+                    `No Persistent task was started. Check with sente run --session ${sessionID} --persistent-status`,
+                  )
+                  await release()
+                  process.exitCode = ExitCode.GoalUnmet
+                  return await record("error", "Persistent task not started", ExitCode.GoalUnmet)
+                }
+                if (goal && !emit("goal", { goal })) {
+                  process.stderr.write(SessionGoal.settledNote(goal) + EOL)
+                  if (goal.persistent && goal.status === "paused" && !PersistentCommand.atCeiling(goal)) {
+                    const flags = PersistentCommand.requiredLimits(goal).map((key) =>
+                      key === "--for" ? "--persistent-for <duration>" : `--goal-${key.slice(2)} <total>`,
+                    )
+                    process.stderr.write(
+                      [`sente run --session ${sessionID} --persistent-resume`, ...flags].join(" ") + EOL,
+                    )
+                  }
                 }
                 if (goal?.status !== "complete") process.exitCode = ExitCode.GoalUnmet
               }
               // A /goal that started no turn (no reviewer model, show, clear) never makes the
               // session busy, so no idle event would ever arrive to end the wait.
               const ran =
-                args.command !== "goal" ||
+                (args.command !== "goal" && args.command !== "persistent") ||
                 (result.data?.info.role === "assistant" && result.data.info.time.created >= sent)
               if (!ran) {
                 await record("completed", undefined, typeof process.exitCode === "number" ? process.exitCode : 0)
@@ -1322,6 +1452,15 @@ export async function runMini(input: MiniCommandInput) {
     message: input.prompt ? [input.prompt] : [],
     command: undefined,
     goal: undefined,
+    persistent: undefined,
+    "persistent-resume": undefined,
+    persistentResume: undefined,
+    "persistent-status": undefined,
+    persistentStatus: undefined,
+    "persistent-for": undefined,
+    persistentFor: undefined,
+    "persistent-every": undefined,
+    persistentEvery: undefined,
     "goal-budget": undefined,
     goalBudget: undefined,
     "goal-max-rounds": undefined,

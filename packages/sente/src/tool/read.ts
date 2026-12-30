@@ -9,6 +9,8 @@ import { InstanceState } from "@/effect/instance-state"
 import { assertExternalDirectoryEffect } from "./external-directory"
 import { Instruction } from "../session/instruction"
 import { isPdfAttachment, sniffAttachmentMime } from "@/util/media"
+import { Config } from "@/config/config"
+import { DataPolicy } from "@/config/data-policy"
 import type { Provider } from "@/provider/provider"
 
 export const DEFAULT_READ_LIMIT = 2000
@@ -22,6 +24,11 @@ const SAMPLE_BYTES = 4096
 // here: the session processor resizes them before storing (attachment.image.max_base64_bytes).
 export const MAX_PDF_BYTES = 10 * 1024 * 1024
 const PDF_HINT = "Extract the text instead, e.g. with bash: pdftotext -layout <file> - | head -n 400"
+// Kept out of read.txt so describeMedia can replace it.
+const MEDIA_HINT =
+  "- This tool can read image files and PDFs and return them as file attachments. PDFs over 10 MB, and media the current model cannot accept, are refused; extract the text instead (e.g. `pdftotext`)."
+const NO_IMAGE_HINT =
+  "Measure instead (dimensions, pixel values, OCR, the code that draws it), and tell the user what you could not check by eye."
 const SUPPORTED_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"])
 
 class ReadStop extends Schema.TaggedErrorClass<ReadStop>()("ReadStop", {}) {}
@@ -40,6 +47,24 @@ export const Parameters = Schema.Struct({
     description: "The maximum number of lines to read (defaults to 2000)",
   }),
 })
+
+/**
+ * The shared text says images can be read. A model that cannot take them believed it, extracted video frames or took
+ * screenshots, and found out only from the refusal, once per session (283 refusals in 161 sessions over two weeks).
+ */
+export function describeMedia(description: string, input: { image: boolean; pdf: boolean } | undefined) {
+  if (!input || (input.image && input.pdf)) return description
+  return description.replace(MEDIA_HINT, () =>
+    [
+      input.image
+        ? "- This tool can read image files and return them as file attachments."
+        : `- The current model cannot see images, so this tool refuses every image file. Do not take screenshots or extract video frames in order to look at them. ${NO_IMAGE_HINT}`,
+      input.pdf
+        ? "- This tool can read PDFs up to 10 MB and return them as file attachments. For larger ones extract the text (e.g. `pdftotext`)."
+        : "- The current model cannot take PDFs, so this tool refuses them. Extract the text instead (e.g. `pdftotext`).",
+    ].join("\n"),
+  )
+}
 
 type Display =
   | {
@@ -70,10 +95,11 @@ type Metadata = {
 export const ReadTool = Tool.define<
   typeof Parameters,
   Metadata,
-  FSUtil.Service | Instruction.Service | LSP.Service | Scope.Scope
+  Config.Service | FSUtil.Service | Instruction.Service | LSP.Service | Scope.Scope
 >(
   "read",
   Effect.gen(function* () {
+    const config = yield* Config.Service
     const fs = yield* FSUtil.Service
     const instruction = yield* Instruction.Service
     const lsp = yield* LSP.Service
@@ -267,6 +293,15 @@ export const ReadTool = Tool.define<
 
       if (!stat) return yield* miss(filepath)
 
+      if (DataPolicy.blockedFile(filepath, instance, (yield* config.get()).dataPolicy)) {
+        return yield* Effect.fail(
+          new Error(
+            `Cannot read ${filepath}: the path matches a dataPolicy denyPaths pattern, so its contents must not be sent to the model. ` +
+              "Do not read it again; ask the user for the information you need instead.",
+          ),
+        )
+      }
+
       if (stat.type === "Directory") {
         const items = yield* list(filepath)
         const limit = params.limit ?? DEFAULT_READ_LIMIT
@@ -318,7 +353,7 @@ export const ReadTool = Tool.define<
           return yield* Effect.fail(
             new Error(
               `Cannot read ${filepath} as ${kind}: the current model (${model.id}) does not accept ${kind} input. ` +
-                (isImage ? "Do not read it again; describe what you need to the user instead." : PDF_HINT),
+                (isImage ? `Do not read it or any other image with this model. ${NO_IMAGE_HINT}` : PDF_HINT),
             ),
           )
         }
@@ -402,7 +437,7 @@ export const ReadTool = Tool.define<
     })
 
     return {
-      description: DESCRIPTION,
+      description: `${DESCRIPTION.trimEnd()}\n${MEDIA_HINT}`,
       parameters: Parameters,
       execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context<Metadata>) =>
         run(params, ctx).pipe(Effect.orDie),
