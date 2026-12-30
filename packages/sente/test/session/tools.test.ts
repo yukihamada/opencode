@@ -33,6 +33,7 @@ const agent: Agent.Info = {
 const model = {
   providerID: ProviderV2.ID.make("test"),
   api: { id: "test-model" },
+  capabilities: { input: { image: true, pdf: true } },
 } as Provider.Model
 
 function fakeMcp() {

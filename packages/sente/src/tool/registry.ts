@@ -8,7 +8,7 @@ import { ShellTool } from "./shell"
 import { EditTool } from "./edit"
 import { GlobTool } from "./glob"
 import { GrepTool } from "./grep"
-import { ReadTool } from "./read"
+import { ReadTool, describeMedia } from "./read"
 import { TaskTool } from "./task"
 import { WaitTool } from "./wait"
 import { Database } from "@sente-ai/core/database/database"
@@ -85,6 +85,8 @@ export interface Interface {
     sessionID?: string
     /** True when the session is a subagent child; memory is root-only. */
     subagent?: boolean
+    /** What the model can be shown; the read tool must not offer media it would refuse. */
+    media?: { image: boolean; pdf: boolean }
   }) => Effect.Effect<Tool.Def[]>
 }
 
@@ -335,7 +337,7 @@ const layer = Layer.effect(
         visible,
         Effect.fnUntraced(function* (tool: Tool.Def) {
           const output = {
-            description: tool.description,
+            description: tool.id === ReadTool.id ? describeMedia(tool.description, input.media) : tool.description,
             parameters: tool.parameters,
             jsonSchema: tool.jsonSchema,
           }
