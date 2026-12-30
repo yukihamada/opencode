@@ -550,6 +550,22 @@ describe("tool.read truncation", () => {
     }),
   )
 
+  it.live("tells a model without image input that no other image will work either", () =>
+    Effect.gen(function* () {
+      const model = {
+        id: "text-only",
+        capabilities: { input: { text: true, audio: false, image: false, video: false, pdf: false } },
+      }
+      const err = yield* fail(
+        FIXTURES_DIR,
+        { filePath: path.join(FIXTURES_DIR, "large-image.png") },
+        { ...ctx, extra: { model } },
+      )
+      expect(err.message).toContain("does not accept image input")
+      expect(err.message).toContain("any other image")
+    }),
+  )
+
   it.live("large image files are properly attached without error", () =>
     Effect.gen(function* () {
       const result = yield* exec(FIXTURES_DIR, { filePath: path.join(FIXTURES_DIR, "large-image.png") })

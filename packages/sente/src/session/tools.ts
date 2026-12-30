@@ -104,6 +104,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     permission: input.session.permission,
     sessionID: input.session.id,
     subagent: input.session.parentID !== undefined,
+    media: input.model.capabilities.input,
   })) {
     const schema = ProviderTransform.schema(input.model, ToolJsonSchema.fromTool(item))
     tools[item.id] = tool({
