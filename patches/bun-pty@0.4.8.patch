@@ -1,0 +1,7 @@
+diff --git a/src/terminal.ts b/src/terminal.ts
+--- a/src/terminal.ts
++++ b/src/terminal.ts
+@@ -175,1 +175,2 @@
+-		this._startReadLoop();
++		// Let spawn callers subscribe before a fast child can emit data or exit.
++		queueMicrotask(() => this._startReadLoop());
