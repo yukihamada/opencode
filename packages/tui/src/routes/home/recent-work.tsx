@@ -17,18 +17,44 @@ import { persistentStatus, readGoal } from "../../util/goal"
 export function homeLabels(locale = terminalLocale()) {
   return locale.startsWith("ja")
     ? {
-        previous: "前回の仕事", recent: "最近の仕事", open: "会話を開く", all: "履歴を見る",
-        loading: "履歴を読み込み中…", error: "履歴を取得できませんでした", retry: "再読込",
-        draft: "再開するには入力を空にしてください", start: "たとえば、こんな仕事から",
-        busy: "実行中", retrying: "再試行待ち", permission: "承認待ち", question: "回答待ち",
-        examples: ["このプロジェクトの次の一手を整理して", "この文章を短く、伝わりやすく直して", "失敗しているテストを調べて直して"],
+        previous: "前回の仕事",
+        recent: "最近の仕事",
+        open: "会話を開く",
+        all: "履歴を見る",
+        loading: "履歴を読み込み中…",
+        error: "履歴を取得できませんでした",
+        retry: "再読込",
+        draft: "再開するには入力を空にしてください",
+        start: "たとえば、こんな仕事から",
+        busy: "実行中",
+        retrying: "再試行待ち",
+        permission: "承認待ち",
+        question: "回答待ち",
+        examples: [
+          "プロジェクトの次の一手を整理して",
+          "この文章を短く、わかりやすくして",
+          "テストの失敗を直して再確認して",
+        ],
       }
     : {
-        previous: "Previous work", recent: "Recent work", open: "Open conversation", all: "Browse history",
-        loading: "Loading history…", error: "Could not load history", retry: "Retry",
-        draft: "Clear your draft to open previous work", start: "Try a task",
-        busy: "Running", retrying: "Retrying", permission: "Approval needed", question: "Answer needed",
-        examples: ["Help me decide the next step for this project", "Make this text shorter and clearer", "Find and fix the failing tests"],
+        previous: "Previous work",
+        recent: "Recent work",
+        open: "Open conversation",
+        all: "Browse history",
+        loading: "Loading history…",
+        error: "Could not load history",
+        retry: "Retry",
+        draft: "Clear your draft to open previous work",
+        start: "Try a task",
+        busy: "Running",
+        retrying: "Retrying",
+        permission: "Approval needed",
+        question: "Answer needed",
+        examples: [
+          "Plan the next step for my project",
+          "Make this text shorter and clearer",
+          "Find and fix the failing tests",
+        ],
       }
 }
 

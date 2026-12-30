@@ -2361,13 +2361,15 @@ export function Prompt(props: PromptProps) {
     if (store.mode === "shell") {
       if (!shell().length) return undefined
       const example = shell()[store.placeholder % shell().length]
-      return `Run a command… "${example}"`
+      return language.text(`コマンドを入力… 「${example}」`, `Run a command… "${example}"`)
     }
     if (persistent.armed()) return language.text("完了条件と確認方法を入力…", "Describe the task and how to verify it…")
     if (goal()?.persistent && goal()?.status === "active")
       return language.text("追加指示を入力 · /persistent で状況確認", "Steer the task · /persistent for details")
     if (!list().length) return undefined
-    return `Ask anything… "${list()[store.placeholder % list().length]}"`
+    if (dimensions().width < 72) return language.text("何を進めますか？", "What can I help with?")
+    const example = list()[store.placeholder % list().length]
+    return language.text(`何を進めますか？ 例「${example}」`, `Ask anything… "${example}"`)
   })
 
   const spinnerDef = createMemo(() => {
