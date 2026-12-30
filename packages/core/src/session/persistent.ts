@@ -12,6 +12,7 @@ export type State = {
   deadline: number
   interval?: number
   wakeAt?: number
+  reviewing?: boolean
   next?: string
   runID?: string
   /** Subtrees already working for another request when this run began. */
@@ -29,6 +30,7 @@ export function read(raw: unknown): State | undefined {
     interval:
       finite(value.interval) && value.interval >= MIN_INTERVAL && value.interval < DAY ? value.interval : undefined,
     wakeAt: finite(value.wakeAt) ? value.wakeAt : undefined,
+    ...(value.reviewing === true ? { reviewing: true } : {}),
     next: typeof value.next === "string" ? value.next : undefined,
     runID: typeof value.runID === "string" ? value.runID : undefined,
     ...(Array.isArray(value.otherTasks)

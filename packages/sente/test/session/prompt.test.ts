@@ -3098,6 +3098,10 @@ it.instance("persistent incorporates steering during review and checks the origi
       .command({ sessionID: chat.id, command: "persistent", arguments: "fix the menu", agent: "build" })
       .pipe(Effect.forkChild)
     yield* pollWithTimeout(llm.hits.pipe(Effect.map((hits) => reviewHits(hits).length || undefined)), "no review")
+    const checking = yield* goalOf(chat.id)
+    expect(checking?.persistent?.reviewing).toBe(true)
+    expect(SessionGoal.describe(checking, "ja")).toContain("判定中")
+    expect(SessionGoal.describe(checking, "en")).toContain("Reviewing")
     yield* prompt.prompt({
       sessionID: chat.id,
       noReply: true,
@@ -3113,6 +3117,7 @@ it.instance("persistent incorporates steering during review and checks the origi
       rounds: 1,
       reason: "mobile and desktop pass",
     })
+    expect(goal?.persistent?.reviewing).toBeUndefined()
     const hits = yield* llm.hits
     expect(workHits(hits)).toHaveLength(3)
     expect(bodyOf(workHits(hits)[2])).toContain("test at 375px")
@@ -3130,7 +3135,8 @@ it.instance("persistent sleeps without another model call, then wakes on a follo
     const chat = yield* sessions.create({ title: "Pinned" })
     yield* work(llm, "check pending")
     yield* review(llm, "VERDICT: continue\nREASON: pending\nNEXT: check the run")
-    yield* work(llm, "checked the log")
+    const gate = yield* Deferred.make<void>()
+    yield* llm.pushMatch(isWork, reply().wait(deferredAsPromise(gate)).text("checked the log").stop())
     yield* review(llm, "VERDICT: done\nREASON: run passed\nNEXT: -")
     const task = yield* prompt
       .command({ sessionID: chat.id, command: "persistent", arguments: "--every 5m check CI", agent: "build" })
@@ -3140,9 +3146,25 @@ it.instance("persistent sleeps without another model call, then wakes on a follo
       "never rested",
     )
     expect(resting.persistent?.next).toBe("check the run")
+    expect(resting.persistent?.reviewing).toBeUndefined()
     expect(resting.rounds).toBe(0)
     expect(workHits(yield* llm.hits)).toHaveLength(1)
-    yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "log is ready" }] })
+    const update = yield* prompt
+      .prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "log is ready" }] })
+      .pipe(Effect.forkChild)
+    yield* pollWithTimeout(
+      llm.hits.pipe(Effect.map((hits) => (workHits(hits).length === 2 ? true : undefined))),
+      "asleep",
+    )
+    const active = yield* goalOf(chat.id)
+    expect(active?.status).toBe("active")
+    expect(active?.persistent?.wakeAt).toBeUndefined()
+    expect(active?.persistent?.next).toBeUndefined()
+    expect(active?.reason).toBeUndefined()
+    expect(active?.persistent?.deadline).toBe(resting.persistent?.deadline)
+    expect(active?.rounds).toBe(0)
+    yield* Deferred.succeed(gate, void 0)
+    yield* Fiber.join(update)
     yield* Fiber.join(task)
     const done = yield* goalOf(chat.id)
     expect(done?.persistent?.wakeAt).toBeUndefined()

@@ -72,6 +72,7 @@ export function persistentStatus(goal: GoalInfo | undefined, language: Language)
   if (!goal?.persistent) return ""
   if (goal.status === "complete") return language === "ja" ? "完了" : "Complete"
   if (goal.status === "paused") return language === "ja" ? "一時停止中" : "Paused"
+  if (goal.persistent.reviewing) return language === "ja" ? "判定中" : "Reviewing"
   if (goal.persistent.wakeAt || goal.waitingSince) return language === "ja" ? "待機中" : "Waiting"
   return language === "ja" ? "作業中" : "Running"
 }
@@ -113,8 +114,10 @@ export function goalSettledNotice(previous: GoalInfo | undefined, next: GoalInfo
       : language === "ja"
         ? "ゴール停止"
         : "Goal paused"
+  const message = `${head}: ${next.reason ?? next.objective}`
   return {
     variant: next.status === "complete" ? ("success" as const) : ("warning" as const),
-    message: `${next.persistent ? "∞ Persistent · " : ""}${head}: ${next.reason ?? next.objective}\n${costLine(next, language)}`,
+    // Persistent keeps its costs visible in the prompt and in the transcript.
+    message: next.persistent ? `∞ Persistent · ${message}` : `${message}\n${costLine(next, language)}`,
   }
 }

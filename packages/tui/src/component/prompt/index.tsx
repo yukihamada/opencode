@@ -296,6 +296,13 @@ export function Prompt(props: PromptProps) {
   })
 
   const goal = createMemo(() => (props.sessionID ? readGoal(sync.session.get(props.sessionID)?.metadata) : undefined))
+  // Reserve room for the interrupt shortcut while a narrow prompt is busy.
+  const compactRun = () =>
+    dimensions().width < 96 &&
+    goal()?.status === "active" &&
+    goal()?.persistent &&
+    !goal()?.persistent?.wakeAt &&
+    status().type !== "idle"
   const persistent = usePersistent({
     session: () => props.sessionID,
     goal,
@@ -312,8 +319,12 @@ export function Prompt(props: PromptProps) {
   createEffect(
     on(goal, (next, previous) => {
       const notice = goalSettledNotice(previous, next, language.current())
-      if (notice && !(next?.persistent && next.status === "complete"))
-        toast.show({ ...notice, duration: next?.persistent ? 3500 : 10000 })
+      if (!notice) return
+      if (!next?.persistent) {
+        toast.show({ ...notice, duration: 10000 })
+        return
+      }
+      if (next.status === "paused") onCleanup(toast.showScoped({ ...notice, duration: 3500 }))
     }),
   )
   // /btw spend since local midnight across the project, from the server: it
@@ -373,6 +384,18 @@ export function Prompt(props: PromptProps) {
       }),
     }
   })
+
+  // A long project path must shrink before either a shortcut or a currency
+  // value. The Persistent panel above already carries the task's total.
+  const footerUsage = (item: { context: string; cost?: string }) => {
+    const full = [item.context, item.cost].filter(Boolean).join(" · ")
+    const mode = goal()?.persistent
+    if (!mode) return full
+    const left = mode.wakeAt ? 20 : status().type === "idle" ? 14 : 36
+    const available = dimensions().width - Bun.stringWidth(`${paletteShortcut()} commands`) - left - 8
+    if (Bun.stringWidth(full) <= available) return full
+    return Bun.stringWidth(item.context) <= available ? item.context : ""
+  }
 
   const [store, setStore] = createStore<{
     prompt: PromptInfo
@@ -2750,6 +2773,11 @@ export function Prompt(props: PromptProps) {
                 </box>
               )}
             </Match>
+            <Match when={goal()?.persistent && !props.hint}>
+              <text fg={theme.textMuted} marginLeft={1} marginRight={1} wrapMode="none" truncate flexShrink={1}>
+                {location()?.directory ?? paths.cwd}
+              </text>
+            </Match>
             <Match when={true}>
               {props.hint ?? (
                 <Show when={props.sessionID} fallback={<text />}>
@@ -2760,8 +2788,13 @@ export function Prompt(props: PromptProps) {
               )}
             </Match>
           </Switch>
-          <Show when={status().type !== "retry"}>
-            <box gap={2} flexDirection="row">
+          <Show when={compactRun() && status().type !== "retry" && !store.interrupt && store.mode === "normal"}>
+            <text fg={theme.textMuted} flexShrink={0}>
+              {paletteShortcut()}
+            </text>
+          </Show>
+          <Show when={status().type !== "retry" && !compactRun()}>
+            <box gap={2} flexDirection="row" flexShrink={goal()?.persistent ? 0 : undefined}>
               <Show when={goalLabel(goal(), language.current())}>
                 {(label) => <text fg={theme.accent}>{label()}</text>}
               </Show>
@@ -2776,7 +2809,7 @@ export function Prompt(props: PromptProps) {
                     <Match when={usage()}>
                       {(item) => (
                         <text fg={theme.textMuted} wrapMode="none">
-                          {[item().context, item().cost].filter(Boolean).join(" · ")}
+                          {footerUsage(item())}
                         </text>
                       )}
                     </Match>

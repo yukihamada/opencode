@@ -156,14 +156,14 @@ export function usePersistent(props: {
                   <text fg={theme.text} maxHeight={2} truncate>
                     {line(goal().objective)}
                   </text>
-                  <Show when={goal().reason}>
+                  <Show when={!goal().persistent?.reviewing && goal().reason}>
                     {(reason) => (
                       <text fg={theme.textMuted} maxHeight={3} truncate>
                         {line(reason())}
                       </text>
                     )}
                   </Show>
-                  <Show when={goal().persistent?.next}>
+                  <Show when={!goal().persistent?.reviewing && goal().persistent?.next}>
                     {(next) => (
                       <text fg={theme.accent} maxHeight={2} truncate>
                         {t("次に ", "Next  ")}
@@ -308,14 +308,34 @@ export function usePersistent(props: {
       const timer = setInterval(() => setNow(Date.now()), 1000)
       onCleanup(() => clearInterval(timer))
     })
-    // Keep the cost warning together when a server has longer custom limits.
-    const short = () => dimensions().width < (armed() ? 80 : 72)
-    const time = () => {
+    const time = (compact = false) => {
       const mode = task()?.persistent
       if (!mode || task()?.status !== "active") return ""
       if (mode.wakeAt)
-        return `${short() ? t("次回", "next") : t("次回まで", "next in")} ${Loop.countdown(mode.wakeAt - now())}`
+        return `${compact ? t("次回", "next") : t("次回まで", "next in")} ${Loop.countdown(mode.wakeAt - now())}`
       return `${t("残り", "left")} ${Loop.countdown(mode.deadline - now())}`
+    }
+    const action = (goal: GoalInfo | undefined) => {
+      if (goal?.status !== "paused") return t("一時停止", "Pause")
+      return PersistentCommand.atCeiling(goal) ? t("詳細 ›", "Details ›") : t("再開 ›", "Resume ›")
+    }
+    const usage = (goal: GoalInfo) => `${money(goal.spent)}/${money(goal.budget)}`
+    const fullUsage = (goal: GoalInfo) =>
+      [`${goal.rounds}/${goal.maxRounds}`, usage(goal), time()].filter(Boolean).join(" · ")
+    // Keep amounts and times intact, including custom limits and double-width text.
+    const availableWidth = () => dimensions().width - 9
+    const short = () => {
+      const goal = task()
+      if (armed() || !goal) return dimensions().width < 80
+      const state = persistentStatus(goal, language.current())
+      return Bun.stringWidth(`∞ Persistent ${state} ${fullUsage(goal)}  ${action(goal)}`) > availableWidth()
+    }
+    const compactUsage = (goal: GoalInfo) => {
+      const totals = `${goal.rounds}/${goal.maxRounds} ${usage(goal)}`
+      const clock = time(true)
+      if (!clock) return totals
+      const row = `${totals}  ${clock}`
+      return Bun.stringWidth(row) <= availableWidth() ? row : `${totals}\n${clock}`
     }
     const detail = () => {
       const goal = task()
@@ -324,6 +344,7 @@ export function usePersistent(props: {
           ? t("次の依頼のみ。追加料金に注意", "Next task only. May cost extra.")
           : t(`次の依頼のみ。${limits()}。追加料金に注意`, `Next task only · ${limits()} · May cost extra`)
       if (goal.status === "paused") return goal.reason ?? goal.objective
+      if (goal.persistent?.reviewing) return t("依頼と結果を照合しています", "Checking the result")
       if (goal.persistent?.next) return t("次に ", "Next  ") + goal.persistent.next
       return goal.objective
     }
@@ -345,8 +366,7 @@ export function usePersistent(props: {
             <Show when={!short() && !armed() && task()}>
               {(goal) => (
                 <text fg={theme.textMuted} wrapMode="none" truncate flexShrink={1}>
-                  {goal().rounds}/{goal().maxRounds} · {money(goal().spent)}/{money(goal().budget)}
-                  {time() ? ` · ${time()}` : ""}
+                  {fullUsage(goal())}
                 </text>
               )}
             </Show>
@@ -363,15 +383,7 @@ export function usePersistent(props: {
                 else panel()
               }}
             >
-              {armed()
-                ? short()
-                  ? t("解除", "Off")
-                  : "/persistent off"
-                : task()?.status === "paused"
-                  ? PersistentCommand.atCeiling(task()!)
-                    ? t("詳細 ›", "Details ›")
-                    : t("再開 ›", "Resume ›")
-                  : t("一時停止", "Pause")}
+              {armed() ? (short() ? t("解除", "Off") : "/persistent off") : action(task())}
             </text>
           </box>
           <Show when={short() && armed()}>
@@ -382,8 +394,7 @@ export function usePersistent(props: {
           <Show when={short() && !armed() && task()}>
             {(goal) => (
               <text fg={theme.textMuted} wrapMode="word">
-                {goal().rounds}/{goal().maxRounds} {money(goal().spent)}/{money(goal().budget)}
-                {time() ? `  ${time()}` : ""}
+                {compactUsage(goal())}
               </text>
             )}
           </Show>

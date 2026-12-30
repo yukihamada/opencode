@@ -273,7 +273,7 @@ test.each([40, 72, 80])("persistent previews server limits and usage before send
   }
 })
 
-test.each([40, 80, 120])("persistent progress, controls and steering at %i columns", async (width) => {
+test.each([40, 72, 80, 120])("persistent progress, controls and steering at %i columns", async (width) => {
   const s = await setup(width, "en")
   try {
     const goal = {
@@ -286,7 +286,7 @@ test.each([40, 80, 120])("persistent progress, controls and steering at %i colum
       spent: 0.21,
       judgeCost: 0.01,
       reason: "Mobile missing",
-      persistent: { deadline: Date.now() + 600_000, next: "Test mobile" },
+      persistent: { deadline: Date.now() + 43_200_000, next: "Test mobile" },
     }
     const update = (info: typeof goal) =>
       s.emit({
@@ -303,6 +303,16 @@ test.each([40, 80, 120])("persistent progress, controls and steering at %i colum
     expect(frame).toContain("Running")
     expect(frame).toContain("Pause")
     expect(frame).toContain("Test mobile")
+    const checking = { ...goal, persistent: { ...goal.persistent, reviewing: true } }
+    update(checking)
+    await wait(() => readGoal(s.ctx.sync.session.get(sessionID)?.metadata)?.persistent?.reviewing === true)
+    await s.app.renderOnce()
+    expect(s.app.captureCharFrame()).toContain("Reviewing")
+    expect(s.app.captureCharFrame()).toContain("Checking the result")
+    expect(s.app.captureCharFrame()).toContain("$0.21/$3.00")
+    expect(s.app.captureCharFrame()).toMatch(/left \d{2}:\d{2}:\d{2}/)
+    expect(s.app.captureCharFrame()).toContain("Pause")
+    expect(s.app.captureCharFrame()).not.toContain("Test mobile")
     await s.submit("also check tablets")
     await wait(() => s.prompts.length === 1)
     expect(s.prompts[0].text).toBe("also check tablets")
@@ -310,6 +320,8 @@ test.each([40, 80, 120])("persistent progress, controls and steering at %i colum
     await wait(() => s.ctx.dialog.stack.length === 1)
     await s.app.renderOnce()
     expect(s.app.captureCharFrame()).toContain("Verify both menus")
+    expect(s.app.captureCharFrame()).not.toContain("Mobile missing")
+    expect(s.app.captureCharFrame()).not.toContain("Test mobile")
     expect(s.app.captureCharFrame()).toContain("$3.00")
     expect(s.app.captureCharFrame()).toContain("$0.01")
     expect(s.prompts).toHaveLength(1)
@@ -318,11 +330,23 @@ test.each([40, 80, 120])("persistent progress, controls and steering at %i colum
     expect(s.prompts[1].text).toBe("/persistent pause")
     update({ ...goal, status: "paused", reason: "Needs approval" })
     await wait(() => s.ctx.toast.currentToast?.message.includes("Needs approval") === true)
+    const result = assistant("msg_2", "msg_1", 0.21)
+    result.tokens.input = 97_000
+    s.emit({ type: "message.updated", properties: { sessionID, info: user("msg_1") } })
+    s.emit({ type: "message.updated", properties: { sessionID, info: result } })
+    await wait(() => s.ctx.sync.data.message[sessionID]?.some((item) => item.id === result.id) ?? false)
     await s.app.renderOnce()
     expect(s.app.captureCharFrame()).toContain("Resume")
+    // This harness mounts Prompt without the app's palette key binding.
+    expect(s.app.captureCharFrame()).toContain(" commands")
+    if (width === 40) expect(s.app.captureCharFrame()).not.toMatch(/turn \$|今回 ¥/)
+    if (width === 120) expect(s.app.captureCharFrame()).toMatch(/turn \$0\.21 \/ today \$|今回 ¥[\d,]+ \/ 今日 ¥/)
     await s.submit("/persistent resume")
     await wait(() => s.prompts.length === 3)
     expect(s.prompts[2].text).toBe("/persistent resume")
+    update({ ...goal, status: "active", reason: "" })
+    await wait(() => readGoal(s.ctx.sync.session.get(sessionID)?.metadata)?.status === "active")
+    expect(s.ctx.toast.currentToast?.message ?? "").not.toContain("Needs approval")
     update({ ...goal, status: "paused", rounds: 200, maxRounds: 200 })
     await wait(() => readGoal(s.ctx.sync.session.get(sessionID)?.metadata)?.rounds === 200)
     await s.app.renderOnce()
@@ -373,9 +397,11 @@ test("persistent stop, extending a limit and clearing the task are distinct from
     s.app.mockInput.pressEnter()
     await wait(() => s.prompt().current.input === "/persistent resume --budget ")
     expect(s.prompts).toHaveLength(1)
+    s.ctx.toast.show({ message: "Another notification", variant: "info" })
     update()
     await wait(() => s.ctx.sync.session.get(sessionID)?.metadata?.goal === undefined)
     await s.app.renderOnce()
+    expect(s.ctx.toast.currentToast?.message).toBe("Another notification")
     expect(s.app.captureCharFrame()).not.toContain("Resume ›")
   } finally {
     await s.teardown()

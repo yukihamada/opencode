@@ -6,6 +6,20 @@ import { Persistent } from "../../src/session/persistent"
 const start = () => Persistent.start({ objective: "check the export", budget: 3, maxRounds: 20 }, 4, 100)
 
 describe("Persistent controls", () => {
+  test("the final receipt keeps the budget and review amounts readable at 40 columns", () => {
+    const goal = { ...start(), status: "complete" as const, spent: 0.0791, judgeCost: 0.0395 }
+    for (const lang of ["ja", "en"] as const) {
+      const costs = SessionGoal.settledNote(goal, lang)
+        .split("\n")
+        .filter((line) => line.includes("$"))
+      expect(costs).toHaveLength(2)
+      expect(costs[0]).toContain("$0.0791")
+      expect(costs[0]).toContain("$3.00")
+      expect(costs[1]).toContain("$0.0395")
+      expect(costs.every((line) => Bun.stringWidth(line) <= 30)).toBe(true)
+    }
+  })
+
   test("the budget boundary is shared by the runner and resume controls despite floating-point sums", () => {
     for (const [spent, budget] of [
       [0.1 + 0.2, 0.3],
@@ -147,6 +161,35 @@ describe("Persistent controls", () => {
 })
 
 describe("Persistent review", () => {
+  test("the work model can keep a literal reply while the reviewer uses the tool log", () => {
+    const goal = start()
+    for (const lang of ["ja", "en"] as const) {
+      const constraint = lang === "ja" ? "指定された文言だけ" : "only the requested text"
+      expect(SessionGoal.kickoff(goal, lang)[1]?.text).toContain(constraint)
+      expect(SessionGoal.continuation(goal, "pending", "recheck", lang)).toContain(constraint)
+      expect(SessionGoal.kickoff({ ...goal, persistent: undefined }, lang)[1]?.text).not.toContain(constraint)
+    }
+    expect(SessionGoal.reminder(goal)).toMatch(/指定された文言だけ|only the requested text/)
+  })
+
+  test("paced reviews distinguish an observation from the condition being monitored", () => {
+    const task = start()
+    const goal = { ...task, persistent: { deadline: 60_100, interval: 10_000 } }
+    for (const lang of ["ja", "en"] as const) {
+      const pending = SessionGoal.judgePrompt(goal, "still pending", lang)
+      const rule = lang === "ja" ? "次回の確認を予約" : "schedules the next check"
+      const guard = pending.indexOf(rule)
+      expect(guard).toBeGreaterThan(pending.indexOf("</work_log>"))
+      expect(pending.slice(guard)).toContain("continue")
+      expect(pending.slice(guard)).toContain("done")
+      expect(SessionGoal.judgeRetryPrompt(goal, "still pending", lang)).toContain(rule)
+      expect(SessionGoal.judgePrompt(task, "check the status once", lang)).not.toContain(rule)
+      expect(SessionGoal.judgePrompt({ ...task, persistent: undefined }, "check the status once", lang)).not.toContain(
+        rule,
+      )
+    }
+  })
+
   test("the run identity changes on resume even when the task id stays the same", () => {
     const task = start()
     const old = { ...task, persistent: { deadline: 30_000, runID: "first" } }

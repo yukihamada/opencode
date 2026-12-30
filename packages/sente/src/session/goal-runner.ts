@@ -308,6 +308,18 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
   const replace = (sessionID: SessionID, expected: SessionGoal.State, next: SessionGoal.State) =>
     expected.status === "active" ? writeGoal(sessionID, expected, next) : Effect.succeed(false)
 
+  // New input supersedes the last review's advice. A manual pause keeps
+  // that checkpoint so resuming without a correction can still use it.
+  const steered = (goal: SessionGoal.State): SessionGoal.State =>
+    goal.persistent
+      ? {
+          ...goal,
+          reason: undefined,
+          repeats: 0,
+          persistent: { ...goal.persistent, wakeAt: undefined, next: undefined },
+        }
+      : goal
+
   // The visible line a settled goal leaves on the last assistant message. The model never
   // sees it again (toModelMessages drops it).
   const note = Effect.fn("SessionGoalRunner.note")(function* (sessionID: SessionID, goal: SessionGoal.State) {
@@ -355,6 +367,7 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
             persistent: {
               ...base.persistent,
               wakeAt: undefined,
+              reviewing: undefined,
               next: end.status === "complete" || end.refused ? undefined : base.persistent.next,
             },
           }
@@ -776,6 +789,12 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
       }
       return "break" as const
     }
+    // The last answer is already visible while the reviewer is still working.
+    // Publish this phase separately so no decision below inherits it.
+    if (current.persistent) {
+      const checking = { ...current, persistent: { ...current.persistent, reviewing: true } }
+      if (!(yield* replace(sessionID, goal, checking))) return "break" as const
+    }
     const judged = yield* judge({ goal: current, sessionID, user: input.lastUser, messages: input.messages })
     if (judged.missing) {
       yield* settle(sessionID, { status: "paused", reason: yield* noJudgeModel(language) }, current)
@@ -798,7 +817,7 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
     if (newer) {
       if (!goal.persistent && SessionGoal.interjected(newer.parts))
         yield* settle(sessionID, { status: "paused", reason: interjection }, charged)
-      else yield* replace(sessionID, goal, charged)
+      else yield* replace(sessionID, goal, steered(charged))
       return "continue" as const
     }
     const next = judged.verdict?.next
@@ -851,8 +870,7 @@ export const make = Effect.fn("SessionGoalRunner.make")(function* (deps: Deps) {
         const changed = Option.isSome(user) && user.value.info.id !== input.lastUser.id
         if (changed || Option.isSome(yield* latch.await.pipe(Effect.timeoutOption(Math.max(0, wakeAt - Date.now()))))) {
           // Steering takes priority. No automatic round has been spent yet.
-          const awake = { ...waiting, persistent: { ...pace, wakeAt: undefined } }
-          return (yield* replace(sessionID, goal, awake)) ? "steered" : "stop"
+          return (yield* replace(sessionID, goal, steered(waiting))) ? "steered" : "stop"
         }
         return "elapsed"
       }).pipe(Effect.ensuring(Effect.sync(() => resting.delete(sessionID))))

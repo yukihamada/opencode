@@ -428,10 +428,15 @@ export function usage(lang: Lang = ProviderQuota.language()) {
 export const money = (value: number) =>
   `$${value >= 1 || value === 0 ? value.toFixed(2) : value.toFixed(4).replace(/(\.\d\d\d*?)0+$/, "$1")}`
 
-export function costLine(goal: State, lang: Lang = ProviderQuota.language()) {
+function costParts(goal: State, lang: Lang) {
   return lang === "ja"
-    ? `費用 ${money(goal.spent)} / 予算 ${money(goal.budget)}（うち判定 ${money(goal.judgeCost)}）`
-    : `cost ${money(goal.spent)} of ${money(goal.budget)} (reviews ${money(goal.judgeCost)})`
+    ? [`費用 ${money(goal.spent)} / 予算 ${money(goal.budget)}`, `うち判定 ${money(goal.judgeCost)}`]
+    : [`cost ${money(goal.spent)} of ${money(goal.budget)}`, `reviews ${money(goal.judgeCost)}`]
+}
+
+export function costLine(goal: State, lang: Lang = ProviderQuota.language()) {
+  const [total, reviews] = costParts(goal, lang)
+  return lang === "ja" ? `${total}（${reviews}）` : `${total} (${reviews})`
 }
 
 export function describe(goal: State | undefined, lang: Lang = ProviderQuota.language()): string {
@@ -442,11 +447,12 @@ export function describe(goal: State | undefined, lang: Lang = ProviderQuota.lan
       : { active: "Goal active", complete: "Goal met", paused: "Goal paused" }[goal.status]
   const progress = lang === "ja" ? `継続 ${goal.rounds}/${goal.maxRounds}回` : `${goal.rounds}/${goal.maxRounds} rounds`
   const mode = goal.persistent
+  const checking = goal.status === "active" && mode?.reviewing
   const format = (time: number) => new Date(time).toLocaleString(lang)
   return [
     `${mode ? "∞ Persistent · " : ""}${head} (${progress}, ${costLine(goal, lang)}): ${goal.objective}`,
-    goal.reason,
-    mode?.next ? `${lang === "ja" ? "次に" : "Next"}  ${mode.next}` : undefined,
+    checking ? (lang === "ja" ? "判定中" : "Reviewing") : goal.reason,
+    !checking && mode?.next ? `${lang === "ja" ? "次に" : "Next"}  ${mode.next}` : undefined,
     mode?.wakeAt ? `${lang === "ja" ? "次回" : "Next check"}  ${format(mode.wakeAt)}` : undefined,
     mode ? `${lang === "ja" ? "期限" : "Deadline"}  ${format(mode.deadline)}` : undefined,
     goal.note,
@@ -474,7 +480,7 @@ export function settledNote(goal: State, lang: Lang = ProviderQuota.language()) 
   const resume = paused && !ceiling && !goal.reason?.includes("/persistent resume")
   return [
     `${goal.persistent ? "∞ Persistent · " : ""}${head}: ${goal.reason ?? goal.objective}`,
-    `(${costLine(goal, lang)})`,
+    ...(goal.persistent ? costParts(goal, lang) : [`(${costLine(goal, lang)})`]),
     goal.note,
     ceiling && !goal.reason?.includes("/persistent clear") ? PersistentCommand.ceilingReason(lang) : undefined,
     resume ? (lang === "ja" ? "再開するには /persistent resume" : "Continue with /persistent resume") : undefined,
@@ -841,6 +847,13 @@ export function judgePrompt(goal: State, work: string, lang: Lang = ProviderQuot
     escape(work || "(no work yet)"),
     "</work_log>",
     "",
+    ...(goal.persistent?.interval
+      ? [
+          lang === "ja"
+            ? "定期確認中です。次回の確認を予約するのは continue の場合だけです。利用者が待っている事象がまだ起きていなければ、途中経過を正しく報告できても continue です。例えばビルド結果の依頼で実行中なら continue です。最終条件の成立と依頼された報告の両方を確認できた時だけ done とします。"
+            : "This is a scheduled check. Only continue schedules the next check. If the requested event has not occurred, choose continue even after a correct progress report. For example, a build still in progress needs another check if the user asked for its result. Use done only with evidence of the final condition and any requested report.",
+        ]
+      : []),
     "Answer in exactly three lines and nothing else.",
     "Line 1 starts with VERDICT: followed by a single word. Use done only when the evidence shows the whole goal is met; when in doubt use continue; use blocked only when the work cannot go on without the user (a decision, credentials, a manual step, an approval) or the goal is impossible. Slow progress is not blocked.",
     "Line 2 starts with REASON: followed by one short line: the evidence it is met, what is still missing (with counts when there are any), or what is needed from the user.",
@@ -875,10 +888,22 @@ export function kickoff(goal: State, lang: Lang = ProviderQuota.language()) {
         escape(goal.objective),
         "</goal>",
         "",
-        "Start now and do not stop to ask what to do next. When you end a turn, a reviewer checks the work against the condition; if it is not met you are asked to continue. The reviewer only trusts evidence, so verify your work and show the result (command output, test results or the relevant file contents).",
+        goal.persistent
+          ? "Start now. Verify the actual result. After each turn the reviewer checks the tool results and your answer against the requested outcome."
+          : "Start now and do not stop to ask what to do next. When you end a turn, a reviewer checks the work against the condition; if it is not met you are asked to continue. The reviewer only trusts evidence, so verify your work and show the result (command output, test results or the relevant file contents).",
         "If you are blocked and need something only the user can provide, such as a decision, credentials, an approval or a manual step, say so clearly and stop.",
+        ...replyFormat(goal, lang),
       ].join("\n"),
     },
+  ]
+}
+
+function replyFormat(goal: State, lang: Lang = ProviderQuota.language()) {
+  if (!goal.persistent) return []
+  return [
+    lang === "ja"
+      ? "判定側はツールの記録を直接確認できます。途中経過でも最終回答でも、利用者が「〜とだけ」と指定したら、指定された文言だけをそのまま返してください。説明・引用符・括弧書き・句読点を足さず、指定の書式を守ってください。"
+      : "The reviewer sees tool results directly. If the user specifies an exact progress or final reply, return only the requested text in that format. Add no explanation, quotes, parentheses or punctuation.",
   ]
 }
 
@@ -919,6 +944,7 @@ export function continuation(
       `<review>${escape(reason)}</review>`,
       ...persistentInstructions(goal),
       tail,
+      ...replyFormat(goal, lang),
     ].join("\n")
   return [...head, "", tail].join("\n")
 }
@@ -938,6 +964,7 @@ export function reminder(goal: State, corrections: string[] = []) {
           ...corrections.map((text) => `<follow_up>${escape(text)}</follow_up>`),
         ]
       : []),
+    ...replyFormat(goal),
     "</system-reminder>",
   ].join("\n")
 }
