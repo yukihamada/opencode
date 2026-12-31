@@ -1,5 +1,5 @@
 import { LayerNode } from "@sente-ai/core/effect/layer-node"
-import { Cause, Duration, Effect, Layer, Schedule, Schema, Semaphore, Context } from "effect"
+import { Cause, Duration, Effect, Layer, Option, Schedule, Schema, Semaphore, Context } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { formatPatch, structuredPatch } from "diff"
 import path from "path"
@@ -22,6 +22,7 @@ export type FileDiff = typeof FileDiff.Type
 
 const prune = "7.days"
 const limit = 2 * 1024 * 1024
+const staleLock = Duration.toMillis("10 minutes")
 const core = ["-c", "core.longpaths=true", "-c", "core.symlinks=true"]
 const cfg = ["-c", "core.autocrlf=false", ...core]
 const quote = [...cfg, "-c", "core.quotepath=false"]
@@ -129,28 +130,54 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           )
         })
 
+        // A git process killed mid-write leaves index.lock behind forever, and every later index write fails.
+        // Only an old lock is removed: a live `git add` on a huge worktree can legitimately hold it for minutes.
+        const clearStaleLock = Effect.fnUntraced(function* () {
+          const file = path.join(state.gitdir, "index.lock")
+          const info = yield* fs.stat(file).pipe(Effect.catch(() => Effect.void))
+          const mtime = info && Option.getOrUndefined(info.mtime)
+          if (!mtime || Date.now() - mtime.getTime() < staleLock) return false
+          const removed = yield* fs.remove(file).pipe(
+            Effect.as(true),
+            Effect.catch(() => Effect.succeed(false)),
+          )
+          if (removed)
+            yield* Effect.logWarning("removed stale snapshot index lock", { file, mtime: mtime.toISOString() })
+          return removed
+        })
+
+        // Every command that writes the snapshot index goes through here. Another Sente process may hold the lock briefly.
+        const retryLock = <A extends GitResult>(run: Effect.Effect<A>, remaining = 8): Effect.Effect<A> =>
+          Effect.gen(function* () {
+            const result = yield* run
+            if (result.code === 0 || remaining === 0 || !result.stderr.includes("index.lock")) return result
+            if (!(yield* clearStaleLock())) yield* Effect.sleep(Math.min(500, 50 * 2 ** (8 - remaining)))
+            return yield* retryLock(run, remaining - 1)
+          })
+
         const drop = Effect.fnUntraced(function* (files: string[]) {
           if (!files.length) return
-          yield* git(
-            [
-              ...cfg,
-              ...args(["rm", "--cached", "-f", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"]),
-            ],
-            {
-              cwd: state.worktree,
-              stdin: encodeTopLevelLiteralPathspecs(files),
-            },
+          yield* retryLock(
+            git(
+              [
+                ...cfg,
+                ...args(["rm", "--cached", "-f", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"]),
+              ],
+              {
+                cwd: state.worktree,
+                stdin: encodeTopLevelLiteralPathspecs(files),
+              },
+            ),
           )
         })
 
         const stage = Effect.fnUntraced(function* (files: string[]) {
           if (!files.length) return
-          const result = yield* git(
-            [...cfg, ...args(["add", "--all", "--sparse", "--pathspec-from-file=-", "--pathspec-file-nul"])],
-            {
+          const result = yield* retryLock(
+            git([...cfg, ...args(["add", "--all", "--sparse", "--pathspec-from-file=-", "--pathspec-file-nul"])], {
               cwd: state.worktree,
               stdin: encodeTopLevelLiteralPathspecs(files),
-            },
+            }),
           )
           if (result.code === 0) return
           yield* Effect.logWarning("failed to add snapshot files", {
@@ -383,11 +410,13 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           return yield* locked(
             Effect.gen(function* () {
               yield* Effect.logInfo("restore", { commit: snapshot })
-              const result = yield* git([...core, ...args(["read-tree", snapshot])], { cwd: state.worktree })
+              const result = yield* retryLock(git([...core, ...args(["read-tree", snapshot])], { cwd: state.worktree }))
               if (result.code === 0) {
-                const checkout = yield* git([...core, ...args(["checkout-index", "-a", "-f"])], {
-                  cwd: state.worktree,
-                })
+                const checkout = yield* retryLock(
+                  git([...core, ...args(["checkout-index", "-a", "-f"])], {
+                    cwd: state.worktree,
+                  }),
+                )
                 if (checkout.code === 0) return
                 yield* Effect.logError("failed to restore snapshot", {
                   snapshot,
@@ -424,9 +453,11 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
 
               const single = Effect.fnUntraced(function* (op: (typeof ops)[number]) {
                 yield* Effect.logInfo("reverting", { file: op.file, hash: op.hash })
-                const result = yield* git([...core, ...args(["checkout", op.hash, "--", op.file])], {
-                  cwd: state.worktree,
-                })
+                const result = yield* retryLock(
+                  git([...core, ...args(["checkout", op.hash, "--", op.file])], {
+                    cwd: state.worktree,
+                  }),
+                )
                 if (result.code === 0) return
                 const tree = yield* git([...core, ...args(["ls-tree", op.hash, "--", op.rel])], {
                   cwd: state.worktree,
@@ -492,11 +523,10 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                 const list = run.filter((item) => have.has(item.rel))
                 if (list.length) {
                   yield* Effect.logInfo("reverting", { hash: first.hash, files: list.length })
-                  const result = yield* git(
-                    [...core, ...args(["checkout", first.hash, "--", ...list.map((item) => item.file)])],
-                    {
+                  const result = yield* retryLock(
+                    git([...core, ...args(["checkout", first.hash, "--", ...list.map((item) => item.file)])], {
                       cwd: state.worktree,
-                    },
+                    }),
                   )
                   if (result.code !== 0) {
                     yield* Effect.logInfo("batched checkout failed, falling back to single-file revert", {
