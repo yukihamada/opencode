@@ -15,8 +15,11 @@ import { ReadTool } from "@/tool/read"
 import { Truncate } from "@/tool/truncate"
 import { TestInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
+import { TestConfig } from "../fixture/config"
+import { Config } from "@/config/config"
+import type { ConfigV1 } from "@sente-ai/core/v1/config/config"
 
-const it = testEffect(
+const toolLayer = (cfg: ConfigV1.Info = {}) =>
   LayerNode.compile(
     LayerNode.group([
       Agent.node,
@@ -26,9 +29,13 @@ const it = testEffect(
       LSP.node,
       Ripgrep.node,
       Truncate.node,
+      Config.node,
     ]),
-  ),
-)
+    [[Config.node, TestConfig.layer({ get: () => Effect.succeed(cfg) })]],
+  )
+
+const it = testEffect(toolLayer())
+const denying = testEffect(toolLayer({ dataPolicy: { mode: "block", denyPaths: ["**/*.env"] } }))
 const ctx = {
   sessionID: SessionID.make("ses_investigate"),
   messageID: MessageID.make("msg_investigate"),
@@ -158,6 +165,21 @@ describe("tool.investigate", () => {
       expect(result.output.match(/<path>/g)).toHaveLength(4)
       const empty = yield* def.execute({ pattern: "absent", path: file }, ctx)
       expect(empty.output).toBe("No matches found")
+    }),
+  )
+
+  denying.instance("keeps the other snippets when one match is under dataPolicy.denyPaths", () =>
+    Effect.gen(function* () {
+      const dir = (yield* TestInstance).directory
+      const fs = yield* FSUtil.Service
+      yield* fs.writeFileString(path.join(dir, "app.env"), "needle=hidden-value")
+      yield* fs.writeFileString(path.join(dir, "app.ts"), "needle visible")
+      const def = yield* (yield* InvestigateTool).init()
+      const result = yield* def.execute({ pattern: "needle" }, ctx)
+      expect(result.metadata.matches).toBe(1)
+      expect(result.output).toContain("needle visible")
+      expect(result.output).not.toContain("hidden-value")
+      expect(result.output).toContain("Matches in 1 file(s) were left out")
     }),
   )
 })

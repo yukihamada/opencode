@@ -26,6 +26,20 @@ describe("sente run (non-interactive subprocess)", () => {
     60_000,
   )
 
+  // The test model takes text only, so the request must not offer to read images.
+  cliIt.concurrent(
+    "sends a read tool description that matches what the model can take",
+    ({ llm, sente }) =>
+      Effect.gen(function* () {
+        yield* llm.text("ok")
+        sente.expectExit(yield* sente.run("say hi"), 0)
+        const input = JSON.stringify(yield* llm.inputs)
+        expect(input).toContain("cannot see images")
+        expect(input).not.toContain("can read image files")
+      }),
+    60_000,
+  )
+
   cliIt.concurrent(
     "prints each completed text part in order around a tool continuation",
     ({ llm, sente }) =>

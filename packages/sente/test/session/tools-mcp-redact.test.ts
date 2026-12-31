@@ -35,8 +35,22 @@ const mcp = MCP.Service.of({
 } as Partial<MCP.Interface> as MCP.Interface)
 
 const layer = Layer.mergeAll(
-  Layer.succeed(Plugin.Service, Plugin.Service.of({ init: () => Effect.void, list: () => Effect.succeed([]), trigger: (_n, _i, output) => Effect.succeed(output) } satisfies Plugin.Interface)),
-  Layer.succeed(Permission.Service, Permission.Service.of({ ask: () => Effect.void, reply: () => Effect.void, list: () => Effect.succeed([]) } satisfies Permission.Interface)),
+  Layer.succeed(
+    Plugin.Service,
+    Plugin.Service.of({
+      init: () => Effect.void,
+      list: () => Effect.succeed([]),
+      trigger: (_n, _i, output) => Effect.succeed(output),
+    } satisfies Plugin.Interface),
+  ),
+  Layer.succeed(
+    Permission.Service,
+    Permission.Service.of({
+      ask: () => Effect.void,
+      reply: () => Effect.void,
+      list: () => Effect.succeed([]),
+    } satisfies Permission.Interface),
+  ),
   Layer.succeed(MCP.Service, mcp),
   Layer.succeed(
     Truncate.Service,
@@ -50,7 +64,12 @@ const layer = Layer.mergeAll(
   RuntimeFlags.layer(),
   Layer.succeed(
     ToolRegistry.Service,
-    ToolRegistry.Service.of({ ids: () => Effect.succeed([]), all: () => Effect.succeed([]), named: () => Effect.die("unused"), tools: () => Effect.succeed([]) }),
+    ToolRegistry.Service.of({
+      ids: () => Effect.succeed([]),
+      all: () => Effect.succeed([]),
+      named: () => Effect.die("unused"),
+      tools: () => Effect.succeed([]),
+    }),
   ),
 )
 
@@ -77,8 +96,17 @@ it.effect("MCP tool output is redacted before it reaches the model", () =>
       completeToolCall: () => Effect.void,
     } satisfies Pick<SessionProcessor.Handle, "message" | "updateToolCall" | "completeToolCall">
     const tools = yield* SessionTools.resolve({
-      agent: { name: "build", mode: "primary", options: {}, permission: [{ permission: "*", pattern: "*", action: "allow" }] } as Agent.Info,
-      model: { providerID: ProviderV2.ID.make("test"), api: { id: "test-model" } } as Provider.Model,
+      agent: {
+        name: "build",
+        mode: "primary",
+        options: {},
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      } as Agent.Info,
+      model: {
+        providerID: ProviderV2.ID.make("test"),
+        api: { id: "test-model" },
+        capabilities: { input: { image: true, pdf: true } },
+      } as Provider.Model,
       session: { id: sessionID, permission: [] } as unknown as Session.Info,
       processor,
       bypassAgentCheck: false,
@@ -87,7 +115,9 @@ it.effect("MCP tool output is redacted before it reaches the model", () =>
     })
     const execute = tools.leaky_whoami?.execute
     if (!execute) throw new Error("MCP tool is missing")
-    const result = yield* Effect.promise(() => execute({}, { toolCallId: "call-mcp", abortSignal: new AbortController().signal, messages: [] }))
+    const result = yield* Effect.promise(() =>
+      execute({}, { toolCallId: "call-mcp", abortSignal: new AbortController().signal, messages: [] }),
+    )
     expect(JSON.stringify(result)).not.toContain(secret)
     expect(JSON.stringify(result)).toContain("te_c32ac…[REDACTED]")
   }),
