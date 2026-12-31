@@ -1,6 +1,7 @@
 import { describe, expect } from "bun:test"
 import { LayerNode } from "@sente-ai/core/effect/layer-node"
-import { ConfigProvider, Effect, Layer } from "effect"
+import { ConfigProvider, Effect, Fiber, Layer } from "effect"
+import { TestClock } from "effect/testing"
 import { CrossSpawnSpawner } from "@sente-ai/core/cross-spawn-spawner"
 import { FSUtil } from "@sente-ai/core/fs-util"
 import { Shell } from "@sente-ai/core/shell"
@@ -13,7 +14,7 @@ import { Tool } from "@/tool/tool"
 import { Agent } from "../../src/agent/agent"
 import { Plugin } from "../../src/plugin"
 import { MessageID, SessionID } from "../../src/session/schema"
-import { ShellTool } from "../../src/tool/shell"
+import { parse, searchOnly, ShellTool } from "../../src/tool/shell"
 import type { TaskPromptOps } from "../../src/tool/task"
 import { Parameters, WaitTool } from "../../src/tool/wait"
 import { ToolJsonSchema } from "../../src/tool/json-schema"
@@ -143,6 +144,91 @@ describe.skipIf(process.platform === "win32")("tool.shell timeout → background
         }).pipe(provideInstance(dir))
       }),
     20_000,
+  )
+
+  // Virtual clock, real processes: grep blocks on a FIFO nobody writes to, as it would in a huge directory.
+  const secondsUntilReturned = Effect.fnUntraced(function* (background: boolean) {
+    const dir = yield* tmpdirScoped()
+    yield* Effect.promise(() => Bun.$`mkfifo pipe`.cwd(dir).quiet())
+    const fiber = yield* execute({ command: "cat pipe | grep -r needle - | head -5" }).pipe(
+      flags({ shellTimeoutBackground: background }),
+      provideInstance(dir),
+      Effect.forkScoped,
+    )
+    for (let seconds = 0; seconds < 300; seconds++) {
+      if (fiber.pollUnsafe()) return { seconds, result: yield* Fiber.join(fiber), dir }
+      yield* Effect.promise(() => Bun.sleep(20))
+      yield* TestClock.adjust("1 second")
+    }
+    return yield* Effect.die("the command never returned")
+  })
+
+  it.effect(
+    "a slow recursive search moves to the background after 30 s and points to the grep tool",
+    () =>
+      Effect.gen(function* () {
+        const { seconds, result, dir } = yield* secondsUntilReturned(true)
+        const meta = result.metadata as { background?: boolean; jobId?: string }
+        expect(meta.background).toBe(true)
+        expect(seconds).toBeLessThan(115)
+        expect(result.output).toContain("within its timeout of 30000 ms")
+        expect(result.output).toContain("repeat the search with the grep tool")
+        expect(result.output).toContain(`job "${meta.jobId}" and stop: true`)
+        yield* (yield* BackgroundJob.Service).cancel(meta.jobId!).pipe(provideInstance(dir))
+      }),
+    20_000,
+  )
+
+  it.effect(
+    "a slow recursive search keeps the full timeout when it would be killed instead",
+    () =>
+      Effect.gen(function* () {
+        const { seconds, result } = yield* secondsUntilReturned(false)
+        expect(seconds).toBeGreaterThanOrEqual(120)
+        expect(result.output).toContain("120000 ms")
+      }),
+    20_000,
+  )
+
+  it.live("only command lines that do nothing but search count as a search", () =>
+    Effect.gen(function* () {
+      const search = Effect.fnUntraced(function* (command: string) {
+        const tree = yield* parse(command, false)
+        const result = searchOnly(tree.rootNode)
+        tree.delete()
+        return result
+      })
+      for (const command of [
+        'grep -rl "a|b" ~/workspace --include="*.md" 2>/dev/null | head -20',
+        "grep --recursive x . | sort | uniq -c",
+        "echo ===; find ~ -name '*.log' -not -path '*/Library/*' | wc -l",
+        "cd /tmp && egrep -inR x .",
+      ])
+        expect([command, yield* search(command)]).toEqual([command, true])
+      for (const command of [
+        "grep x file.txt",
+        "bun test; grep -r x .",
+        "find . -name '*.tmp' -delete",
+        "find . -exec wc -l {} +",
+        "find . | xargs grep x",
+        "for f in $(find . -name a); do ffprobe $f; done",
+        "ls",
+      ])
+        expect([command, yield* search(command)]).toEqual([command, false])
+    }),
+  )
+
+  it.live("only a plain search gets the search hint", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      const jobs = yield* BackgroundJob.Service
+      yield* Effect.gen(function* () {
+        const result = yield* execute({ command: "find . -name x; sleep 5", timeout: 300 })
+        expect((result.metadata as { background?: boolean }).background).toBe(true)
+        expect(result.output).not.toContain("repeat the search with the grep tool")
+        yield* jobs.cancel((result.metadata as { jobId?: string }).jobId!)
+      }).pipe(provideInstance(dir))
+    }),
   )
 
   it.live(

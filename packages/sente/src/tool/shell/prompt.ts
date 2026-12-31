@@ -272,11 +272,16 @@ export function timeoutUnitHint(timeoutMs: number) {
   return `Note: the timeout is in milliseconds, so ${timeoutMs} means ${timeoutMs / 1000} s (the wait tool counts seconds; this one does not). For a test suite, build or install, pass a value such as 600000 (10 minutes).`
 }
 
+/** Shown when a recursive grep/find outlives its timeout: the model reads this right when it would otherwise wait. */
+export function slowSearchHint(job: string) {
+  return `This is a plain file search that covers too many files. Instead of waiting for it, stop it (call the wait tool with job "${job}" and stop: true) and repeat the search with the grep tool (set path and include, e.g. "*.md") or the glob tool, which are usually much faster, or search a narrower directory.`
+}
+
 /** The timeout bullet of every shell profile. */
 export function timeoutNote(defaultTimeoutMs: number, background: boolean) {
   if (!background)
     return `You can specify an optional timeout in milliseconds. If not specified, commands will time out after ${defaultTimeoutMs}ms.`
-  return `You can specify an optional timeout in milliseconds (default ${defaultTimeoutMs}ms). A command still running at its timeout is not stopped: it moves to the background as a job, and the result tells you how its outcome reaches you (a notification later, or the wait tool, which is offered once such a job exists). Do not start another copy while it runs.`
+  return `You can specify an optional timeout in milliseconds (default ${defaultTimeoutMs}ms, shorter for plain recursive grep/find searches). A command still running at its timeout is not stopped: it moves to the background as a job, and the result tells you how its outcome reaches you (a notification later, or the wait tool, which is offered once such a job exists). Do not start another copy while it runs.`
 }
 
 export function render(
