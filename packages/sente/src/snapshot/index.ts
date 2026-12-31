@@ -129,28 +129,39 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           )
         })
 
+        const retryLock = <A extends GitResult>(run: Effect.Effect<A>, remaining = 8): Effect.Effect<A> =>
+          Effect.flatMap(run, (result) => {
+            const contended =
+              result.code !== 0 && /index\.lock|Unable to create .*\.lock|another git process/i.test(result.stderr)
+            if (!contended || remaining === 0) return Effect.succeed(result)
+            return Effect.sleep(Duration.millis(Math.min(500, 50 * 2 ** (8 - remaining)))).pipe(
+              Effect.andThen(retryLock(run, remaining - 1)),
+            )
+          })
+
         const drop = Effect.fnUntraced(function* (files: string[]) {
           if (!files.length) return
-          yield* git(
-            [
-              ...cfg,
-              ...args(["rm", "--cached", "-f", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"]),
-            ],
-            {
-              cwd: state.worktree,
-              stdin: encodeTopLevelLiteralPathspecs(files),
-            },
+          yield* retryLock(
+            git(
+              [
+                ...cfg,
+                ...args(["rm", "--cached", "-f", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"]),
+              ],
+              {
+                cwd: state.worktree,
+                stdin: encodeTopLevelLiteralPathspecs(files),
+              },
+            ),
           )
         })
 
         const stage = Effect.fnUntraced(function* (files: string[]) {
           if (!files.length) return
-          const result = yield* git(
-            [...cfg, ...args(["add", "--all", "--sparse", "--pathspec-from-file=-", "--pathspec-file-nul"])],
-            {
+          const result = yield* retryLock(
+            git([...cfg, ...args(["add", "--all", "--sparse", "--pathspec-from-file=-", "--pathspec-file-nul"])], {
               cwd: state.worktree,
               stdin: encodeTopLevelLiteralPathspecs(files),
-            },
+            }),
           )
           if (result.code === 0) return
           yield* Effect.logWarning("failed to add snapshot files", {

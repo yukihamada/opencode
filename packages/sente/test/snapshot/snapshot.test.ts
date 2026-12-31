@@ -10,10 +10,13 @@ import { Snapshot } from "../../src/snapshot"
 import {
   disposeAllInstances,
   provideInstance,
+  requireInstance,
   testInstanceStoreLayer,
   TestInstance,
   tmpdirScoped,
 } from "../fixture/fixture"
+import { Global } from "@sente-ai/core/global"
+import { Hash } from "@sente-ai/core/util/hash"
 import { testEffect } from "../lib/effect"
 
 const it = testEffect(
@@ -112,6 +115,42 @@ it.instance(
     Effect.gen(function* () {
       yield* rm(`${tmp.path}/a.txt`)
       expect((yield* snapshot.patch(before)).files).toContain(fwd(tmp.path, "a.txt"))
+    }),
+  ),
+  { git: true },
+)
+
+it.instance(
+  "waits for a contended snapshot index lock instead of dropping changes",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      const ctx = yield* requireInstance
+      const gitdir = path.join(Global.Path.data, "snapshot", ctx.project.id, Hash.fast(ctx.worktree))
+      const lock = path.join(gitdir, "index.lock")
+      yield* write(lock, "")
+      yield* write(`${tmp.path}/c.txt`, "C")
+      const release = yield* Effect.forkScoped(Effect.sleep("500 millis").pipe(Effect.andThen(rm(lock))))
+      const patch = yield* snapshot.patch(before)
+      yield* Fiber.join(release)
+      expect(patch.files).toContain(fwd(tmp.path, "c.txt"))
+    }),
+  ),
+  { git: true },
+)
+
+it.instance(
+  "diff reflects edits made while the snapshot index lock was contended",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      const ctx = yield* requireInstance
+      const gitdir = path.join(Global.Path.data, "snapshot", ctx.project.id, Hash.fast(ctx.worktree))
+      const lock = path.join(gitdir, "index.lock")
+      yield* write(lock, "")
+      yield* write(`${tmp.path}/b.txt`, "contended edit")
+      const release = yield* Effect.forkScoped(Effect.sleep("500 millis").pipe(Effect.andThen(rm(lock))))
+      const diff = yield* snapshot.diff(before)
+      yield* Fiber.join(release)
+      expect(diff).toContain("contended edit")
     }),
   ),
   { git: true },
