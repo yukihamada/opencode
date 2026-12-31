@@ -157,6 +157,51 @@ it.instance(
 )
 
 it.instance(
+  "recovers from an index lock left behind by a killed git process",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      const ctx = yield* requireInstance
+      const lock = path.join(Global.Path.data, "snapshot", ctx.project.id, Hash.fast(ctx.worktree), "index.lock")
+      const abandon = Effect.gen(function* () {
+        yield* write(lock, "")
+        yield* Effect.promise(() => fs.utimes(lock, new Date(0), new Date(0)))
+      })
+
+      yield* abandon
+      yield* write(`${tmp.path}/b.txt`, "edited")
+      const patch = yield* snapshot.patch(before)
+      expect(patch.files).toEqual([fwd(tmp.path, "b.txt")])
+
+      yield* abandon
+      yield* snapshot.revert([patch])
+      expect(yield* readText(`${tmp.path}/b.txt`)).toBe(tmp.extra.bContent)
+
+      yield* write(`${tmp.path}/b.txt`, "edited again")
+      yield* abandon
+      yield* snapshot.restore(before)
+      expect(yield* readText(`${tmp.path}/b.txt`)).toBe(tmp.extra.bContent)
+      expect(yield* exists(lock)).toBe(false)
+    }),
+  ),
+  { git: true },
+)
+
+it.instance(
+  "leaves a recent index lock in place because its owner may still be running",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      const ctx = yield* requireInstance
+      const lock = path.join(Global.Path.data, "snapshot", ctx.project.id, Hash.fast(ctx.worktree), "index.lock")
+      yield* write(lock, "")
+      yield* write(`${tmp.path}/b.txt`, "edited")
+      yield* snapshot.patch(before)
+      expect(yield* exists(lock)).toBe(true)
+    }),
+  ),
+  { git: true },
+)
+
+it.instance(
   "revert should remove new files",
   withTrackedSnapshot(({ tmp, snapshot, before }) =>
     Effect.gen(function* () {
