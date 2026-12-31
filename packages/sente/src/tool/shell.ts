@@ -80,6 +80,15 @@ const CMD_FILES = new Set([
   "rmdir",
   "type",
 ])
+// Commands that only print or filter text. A command line made of these and a recursive grep/find is just a search.
+const FILTERS = new Set(
+  "awk basename cat cd cut date dirname echo egrep false fgrep find grep head ls printf pwd sed sort tail test tr true uniq wc [".split(
+    " ",
+  ),
+)
+// In 14 days, 202 such searches (mostly over ~/workspace) sat out the full 2 minutes without finishing, while the
+// grep tool answered one of the same queries in 3 seconds. 81% of the rest finish within 5 seconds.
+const SEARCH_TIMEOUT_MS = 30_000
 const FLAGS = new Set(["-destination", "-literalpath", "-path"])
 const SWITCHES = new Set(["-confirm", "-debug", "-force", "-nonewline", "-recurse", "-verbose", "-whatif"])
 
@@ -160,6 +169,19 @@ function redirected(node: Node) {
 
 function commands(node: Node) {
   return node.descendantsOfType("command").filter((child): child is Node => Boolean(child))
+}
+
+/** Whether the command line does nothing but walk directories with grep -r or find and filter what they print. */
+export function searchOnly(root: Node) {
+  const list = commands(root).map((node) => parts(node).map((item) => item.text))
+  if (!list.every((tokens) => FILTERS.has(tokens[0] ?? ""))) return false
+  if (list.some((tokens) => tokens[0] === "find" && tokens.some((arg) => /^-(exec|ok|delete|fprint|fls)/.test(arg))))
+    return false
+  return list.some((tokens) => {
+    if (tokens[0] === "find") return true
+    if (!/^[ef]?grep$/.test(tokens[0] ?? "")) return false
+    return tokens.some((arg) => /^-[a-zA-Z]*[rR]/.test(arg) || /^--(dereference-)?recursive$/.test(arg))
+  })
 }
 
 function unquote(text: string) {
@@ -370,7 +392,7 @@ function tail(text: string, maxLines: number, maxBytes: number) {
   }
 }
 
-const parse = Effect.fn("ShellTool.parse")(function* (command: string, ps: boolean) {
+export const parse = Effect.fn("ShellTool.parse")(function* (command: string, ps: boolean) {
   const tree = yield* Effect.promise(() => parser().then((p) => (ps ? p.ps : p.bash).parse(command)))
   if (!tree) throw new Error("Failed to parse command")
   return tree
@@ -614,6 +636,8 @@ export const ShellTool = Tool.define(
         sandbox?: string[]
         /** Move the command to the background when the timeout expires instead of killing it. */
         background: boolean
+        /** A plain directory search: if it does not finish in time, point to the faster tools. */
+        search: boolean
       },
       ctx: Tool.Context,
     ) {
@@ -865,6 +889,7 @@ export const ShellTool = Tool.define(
                 mustWait
                   ? `This session ends when you finish your reply, and the command is stopped then. Before you finish, call the wait tool with job "${info.id}"; if it returns pending, call it again until the job has finished.`
                   : "You will be notified automatically when it finishes. Wait for that notification instead of checking on it; if you have nothing else to do now, end your reply.",
+                ...(input.search ? [ShellPrompt.slowSearchHint(info.id)] : []),
                 `Do not start another copy while it is running. To stop it early, call the wait tool with job "${info.id}" and stop: true.`,
                 "(Setting SENTE_SHELL_TIMEOUT_BACKGROUND=0 turns this off: timed-out commands are then stopped.)",
               ])
@@ -954,14 +979,15 @@ export const ShellTool = Tool.define(
               if (params.timeout !== undefined && params.timeout < 0) {
                 throw new Error(`Invalid timeout value: ${params.timeout}. Timeout must be a positive number.`)
               }
-              const timeout = params.timeout ?? defaultTimeoutMs
               const ps = Shell.ps(shell)
               let sandbox: string[] | undefined
+              let search = false
               yield* Effect.scoped(
                 Effect.gen(function* () {
                   const tree = yield* Effect.acquireRelease(parse(params.command, ps), (tree) =>
                     Effect.sync(() => tree.delete()),
                   )
+                  search = !ps && searchOnly(tree.rootNode)
                   const scan = yield* collect(tree.rootNode, cwd, ps, shell, instanceCtx)
                   if (!containsPath(cwd, instanceCtx)) scan.dirs.add(cwd)
                   const token = confinable(scan, ps) ? crypto.randomUUID() : undefined
@@ -981,9 +1007,15 @@ export const ShellTool = Tool.define(
                   command: params.command,
                   cwd,
                   env: yield* shellEnv(ctx, cwd),
-                  timeout,
+                  // Shortened only when the command survives its timeout; otherwise its result would be lost.
+                  timeout:
+                    params.timeout ??
+                    (search && flags.shellTimeoutBackground
+                      ? Math.min(SEARCH_TIMEOUT_MS, defaultTimeoutMs)
+                      : defaultTimeoutMs),
                   sandbox,
                   background: flags.shellTimeoutBackground,
+                  search,
                 },
                 ctx,
               )
