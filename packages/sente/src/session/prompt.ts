@@ -1296,6 +1296,7 @@ const layer = Layer.effect(
               sessionID,
               auto: task.auto,
               overflow: task.overflow,
+              moved: fallback,
             })
             if (result === "stop") break
             continue
