@@ -799,6 +799,71 @@ it.instance("loop skips a fallback model the server does not have and tries the 
   }),
 )
 
+// 2027-01-02: teai's balance had run out and the turn had moved to a local model that answered. Its first tool
+// step filled that model's window, and the session ended because the summary was only retried on the blocked
+// model the user had picked.
+it.instance("loop compacts on the model the turn moved to when the picked and compaction models are blocked", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => {
+      const base = threeModels(url)
+      const models = base.provider.test.models
+      return {
+        ...base,
+        agent: { ...base.agent, compaction: { model: "test/beta/backup" } },
+        provider: {
+          test: {
+            ...base.provider.test,
+            models: { ...models, "gamma/third": { ...models["gamma/third"], limit: { context: 8191, output: 4096 } } },
+          },
+        },
+      }
+    })
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({
+      title: "Pinned",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    const blocked = (id: string) =>
+      raw({
+        chunks: [
+          {
+            error: {
+              message: `Generation did not complete: API error (503): Upstream provider for \`${id}\` is blocked at the account level (upstream returned 402, typically an exhausted balance or a revoked key). Retry shortly.`,
+              type: "upstream_error",
+              code: "generation_failed",
+            },
+          },
+        ],
+      })
+    yield* llm.push(blocked("alpha/main"), blocked("beta/backup"))
+    yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 11900, output: 100 }).stop())
+    yield* llm.push(blocked("beta/backup"))
+    yield* llm.text("summary by third")
+    yield* llm.text("done by third")
+
+    const result = yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("alpha/main") },
+      parts: [{ type: "text", text: "hello" }],
+    })
+
+    expect((yield* llm.inputs).map((input) => input.model)).toEqual([
+      "alpha/main",
+      "beta/backup",
+      "gamma/third",
+      "beta/backup",
+      "gamma/third",
+      "gamma/third",
+    ])
+    expect(result.info.role === "assistant" && result.info.error).toBeUndefined()
+    expect(result.parts).toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: "text", text: "done by third" })]),
+    )
+  }),
+)
+
 it.instance("loop reports a missing model the user picked instead of moving to another model", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(threeModels)

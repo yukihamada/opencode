@@ -230,11 +230,14 @@ test("home preserves drafts and attachments and does not resume through an open 
   }
 })
 
-test("empty history offers examples that populate the real prompt", async () => {
+test.each([40, 80])("empty history shows one line per example at %i columns", async (width) => {
   await using tmp = await tmpdir()
-  const { app, ctx, click } = await mount(tmp.path, 80, 24, [])
+  const { app, ctx, click } = await mount(tmp.path, width, 24, [])
   try {
-    expect(app.captureCharFrame()).toContain(homeLabels().start)
+    const frame = app.captureCharFrame()
+    expect(frame).toContain(homeLabels().start)
+    for (const example of homeLabels().examples) expect(frame).toContain(`› ${example}`)
+    if (width === 40) expect(frame).toMatch(/何を進めますか？|What can I help with\?/)
     await click("home-example-0")
     expect(ctx.prompt.current!.current.input).toBe(homeLabels().examples[0])
     expect(ctx.route.data.type).toBe("home")

@@ -1499,6 +1499,93 @@ describe("session.compaction.process", () => {
     })
   }
 
+  // On 2027-01-02 the compaction model and the picked model were both blocked, and the session ended although
+  // another configured model still answered.
+  const blocked = (id: string) => ({
+    message: `Generation did not complete: API error (503): Upstream provider for \`${id}\` is blocked at the account level (upstream returned 402, typically an exhausted balance or a revoked key).`,
+    statusCode: 503,
+  })
+  const missing = (id: string) => ({ message: `model '${id}' not found`, statusCode: 404 })
+  for (const item of [
+    {
+      name: "moves the summary to another configured model when the compaction and picked models are blocked",
+      failures: [blocked("luna"), blocked("test-model")],
+      spare: 100_000,
+      models: ["luna", "test-model", "spare"],
+      result: "continue" as const,
+    },
+    {
+      name: "does not move the summary to a model whose window is too small for it",
+      failures: [blocked("luna"), blocked("test-model")],
+      spare: 10,
+      models: ["luna", "test-model"],
+      result: "stop" as const,
+    },
+    {
+      name: "does not move the summary elsewhere when the model the user picked is missing",
+      failures: [blocked("luna"), missing("test-model")],
+      spare: 100_000,
+      models: ["luna", "test-model"],
+      result: "stop" as const,
+    },
+  ]) {
+    itCompaction.instance(item.name, () => {
+      const stub = llm()
+      const models: ModelV2.ID[] = []
+      for (const failure of item.failures) {
+        stub.push((input) => {
+          models.push(input.model.id)
+          return Stream.fail(
+            new APICallError({
+              message: failure.message,
+              url: "https://example.com/v1/chat/completions",
+              requestBodyValues: {},
+              statusCode: failure.statusCode,
+              responseBody: JSON.stringify({ error: { message: failure.message } }),
+              isRetryable: false,
+            }),
+          )
+        })
+      }
+      stub.push(reply("summary from the spare model", (input) => models.push(input.model.id)))
+      const named = (id: string, context: number) => {
+        const model = createModel({ context, output: 32_000 })
+        return { ...model, id: ModelV2.ID.make(id), api: { ...model.api, id } }
+      }
+      const known = [named("test-model", 100_000), named("luna", 100_000), named("spare", item.spare)]
+      const provider = ProviderTest.fake({
+        model: known[0],
+        getModel: (providerID, modelID) => {
+          const found = known.find((model) => model.providerID === providerID && model.id === modelID)
+          return found ? Effect.succeed(found) : Effect.die(new Error(`Unknown test model: ${providerID}/${modelID}`))
+        },
+      })
+      const base = Schema.decodeUnknownSync(ConfigV1.Info)({}) as ConfigV1.Info
+      const config = Layer.succeed(
+        Config.Service,
+        TestConfig.make({
+          get: () =>
+            Effect.succeed({ ...base, small_model: "test/spare", agent: { compaction: { model: "test/luna" } } }),
+        }),
+      )
+
+      return Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const session = yield* ssn.create({})
+        const msg = yield* createUserMessage(session.id, "hello")
+        const result = yield* SessionCompaction.use.process({
+          parentID: msg.id,
+          messages: yield* ssn.messages({ sessionID: session.id }),
+          sessionID: session.id,
+          auto: false,
+        })
+
+        expect(result).toBe(item.result)
+        expect(models).toEqual(item.models.map((id) => ModelV2.ID.make(id)))
+      }).pipe(withCompaction({ llm: stub.llmLayer, provider, config }))
+    })
+  }
+
   itCompaction.instance(
     "stops quickly when aborted during retry backoff",
     () => {

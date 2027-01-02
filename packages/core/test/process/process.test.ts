@@ -229,6 +229,19 @@ describe("AppProcess", () => {
       }),
     )
 
+    // `git add --pathspec-from-file=-` does this when index.lock is held. The write is buffered and reported as done, so
+    // the EPIPE arrives after the sink stopped listening and used to surface as an uncaught exception.
+    ;(process.platform === "win32" ? it.live.skip : it.live)(
+      "reports the exit code of a command that closes stdin before it is written",
+      Effect.gen(function* () {
+        const svc = yield* AppProcess.Service
+        const result = yield* svc.run(ChildProcess.make("sh", ["-c", "exec <&-; sleep 0.4; exit 3"]), {
+          stdin: Stream.fromEffect(Effect.sleep("150 millis").pipe(Effect.as(new TextEncoder().encode("ignored")))),
+        })
+        expect(result.exitCode).toBe(3)
+      }),
+    )
+
     it.effect(
       "feeds a Uint8Array to stdin",
       Effect.gen(function* () {
