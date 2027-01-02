@@ -177,6 +177,8 @@ export interface Interface {
     sessionID: SessionID
     auto: boolean
     overflow?: boolean
+    /** The model the turn has moved to because its own is blocked upstream (see SessionModelFallback). */
+    moved?: { providerID: ProviderV2.ID; modelID: ModelV2.ID }
   }) => Effect.Effect<"continue" | "stop">
   readonly create: (input: {
     sessionID: SessionID
@@ -325,12 +327,14 @@ const layer = Layer.effect(
       sessionID: SessionID
       auto: boolean
       overflow?: boolean
+      moved?: { providerID: ProviderV2.ID; modelID: ModelV2.ID }
     }) {
       const parent = input.messages.findLast((m) => m.info.id === input.parentID)
       if (!parent || parent.info.role !== "user") {
         throw new Error(`Compaction parent must be a user message: ${input.parentID}`)
       }
       const userMessage = parent.info
+      const turnModel = input.moved ?? userMessage.model
       const compactionPart = parent.parts.find((part): part is SessionV1.CompactionPart => part.type === "compaction")
 
       let messages = input.messages
@@ -361,7 +365,7 @@ const layer = Layer.effect(
       const agent = yield* agents.get("compaction")
       const model = agent.model
         ? yield* provider.getModel(agent.model.providerID, agent.model.modelID).pipe(Effect.orDie)
-        : yield* provider.getModel(userMessage.model.providerID, userMessage.model.modelID).pipe(Effect.orDie)
+        : yield* provider.getModel(turnModel.providerID, turnModel.modelID).pipe(Effect.orDie)
       const cfg = yield* config.get()
       const history = compactionPart && messages.at(-1)?.info.id === input.parentID ? messages.slice(0, -1) : messages
       const prior = completedCompactions(history)
@@ -394,18 +398,38 @@ const layer = Layer.effect(
           .join("\n\n")
       const ctx = yield* InstanceState.context
       // The compaction agent may name its own model (sente.json: agent.compaction.model). When that model has no
-      // route or is missing, the summary is retried once on the model of the user's turn: on 2026-12-22 the
+      // route or is missing, the summary is retried on the model the turn is running on: on 2026-12-22 the
       // configured teai/openai/gpt-6-luna answered 404 "model not available at this provider" and every
       // compaction failed (4 times in run 44ada45a), stopping sessions whose own model still answered.
-      const own = agent.model
-        ? yield* provider
-            .getModel(userMessage.model.providerID, userMessage.model.modelID)
-            .pipe(Effect.orElseSucceed(() => undefined))
-        : undefined
-      const spare = own && (own.providerID !== model.providerID || own.id !== model.id) ? own : undefined
-      const retryable = (error: SessionV1.Assistant["error"]) =>
-        SessionModelFallback.switchable(error) || SessionModelFallback.absent(error)
-      const summarize = Effect.fnUntraced(function* (model: Provider.Model, fallback: boolean) {
+      // When that one is blocked too, the other configured models follow, as in the turn itself: on 2027-01-02
+      // teai's balance had run out, the turn had moved to a local model that answered, and the session still
+      // ended because its summary was only retried on the blocked model the user had picked.
+      const resolve = (ref: { providerID: string; modelID: string }) =>
+        provider
+          .getModel(ProviderV2.ID.make(ref.providerID), ModelV2.ID.make(ref.modelID))
+          .pipe(Effect.orElseSucceed(() => undefined))
+      const own = yield* resolve(turnModel)
+      const spares = yield* Effect.forEach(SessionModelFallback.candidates(cfg), resolve)
+      const size = Token.estimate(nextPrompt) + (compacting.prompt ? Token.estimate(conversation) : 0)
+      const tried = [model]
+      const same = (a: Provider.Model, b: Provider.Model) => a.providerID === b.providerID && a.id === b.id
+      // The model to retry the summary on after `error` from the last tried one; undefined = report the error.
+      const successor = (error: SessionV1.Assistant["error"]) => {
+        const failed = tried[tried.length - 1]
+        // A missing model the user picked is theirs to see, and a local turn must not move to a cloud model.
+        const picked = !input.moved && own !== undefined && same(failed, own)
+        if (!SessionModelFallback.switchable(error) && (picked || !SessionModelFallback.absent(error))) return undefined
+        if (own && !tried.some((item) => same(item, own))) return own
+        const families = new Set(tried.map((item) => SessionModelFallback.family(item.api.id)))
+        return spares.find(
+          (item): item is Provider.Model =>
+            item !== undefined &&
+            !families.has(SessionModelFallback.family(item.api.id)) &&
+            // Some local servers silently cut a prompt that does not fit, which would lose history.
+            (item.limit.context === 0 || size < item.limit.context),
+        )
+      }
+      const summarize = Effect.fnUntraced(function* (model: Provider.Model) {
         const msg: SessionV1.Assistant = {
           id: MessageID.ascending(),
           role: "assistant",
@@ -437,7 +461,7 @@ const layer = Layer.effect(
           assistantMessage: msg,
           sessionID: input.sessionID,
           model,
-          resumes: (error) => fallback && retryable(error),
+          resumes: (error) => successor(error) !== undefined,
         })
         const result = yield* processor
           .process({
@@ -480,17 +504,21 @@ const layer = Layer.effect(
           )
         return { processor, result }
       })
-      const first = yield* summarize(model, spare !== undefined)
-      const retry = spare !== undefined && first.result === "stop" && retryable(first.processor.message.error)
-      if (retry) {
-        yield* Effect.logWarning("compaction model failed, retrying on the session model", {
+      let attempt = yield* summarize(model)
+      while (attempt.result === "stop") {
+        const next = successor(attempt.processor.message.error)
+        if (!next) break
+        const failed = tried[tried.length - 1]
+        yield* Effect.logWarning("compaction model failed, retrying on another model", {
           "session.id": input.sessionID,
-          failed: `${model.providerID}/${model.id}`,
-          next: `${spare.providerID}/${spare.id}`,
+          failed: `${failed.providerID}/${failed.id}`,
+          next: `${next.providerID}/${next.id}`,
         })
-        yield* session.updateMessage(first.processor.message)
+        yield* session.updateMessage(attempt.processor.message)
+        tried.push(next)
+        attempt = yield* summarize(next)
       }
-      const { processor, result } = retry ? yield* summarize(spare, false) : first
+      const { processor, result } = attempt
 
       if (result === "compact") {
         processor.message.error = new SessionV1.ContextOverflowError({
